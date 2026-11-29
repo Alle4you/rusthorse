@@ -326,6 +326,21 @@ Screen-lock and suspend locking are implemented too. No other connector is
 planned: `rusthorse run` serves databases, devices and SSH. Published
 packages remain planned. See [docs/roadmap.md](docs/roadmap.md).
 
+## Tests
+
+From the repository root, run these commands in order:
+
+```sh
+cargo test --all-features
+cargo test --no-default-features
+cargo test -p rusthorse-dialog
+cargo test -p rusthorse-manager
+```
+
+The first two commands test the CLI, agent and broker. The graphical tests
+run on a virtual display. See [CONTRIBUTING.md](CONTRIBUTING.md) for test
+requirements and the full list of checks.
+
 ## Contributing
 
 Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md); for
