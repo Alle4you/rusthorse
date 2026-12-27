@@ -77,26 +77,44 @@ impl Manager {
         if self.needs_open_vault() {
             return;
         }
-        let dialog = gtk::FileDialog::builder()
-            .title("Import from a .env file")
-            .modal(true)
-            .build();
         let weak = Rc::downgrade(self);
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            let Some(s) = weak.upgrade() else { return };
-            let Ok(file) = result else { return };
-            let Some(path) = file.path().and_then(|p| p.to_str().map(String::from)) else {
-                s.feedback(
-                    "Rusthorse imports only from a local file with a UTF-8 path.",
-                    true,
+        let title = "Import from a .env file";
+        choose_file(&self.window, title, Start::Open(""), move |picked| {
+            if let Some(s) = weak.upgrade() {
+                s.picked_dotenv(picked);
+            }
+        });
+    }
+
+    /// Ask the agent for the names in the file chosen, or say why there is
+    /// none.
+    pub(super) fn picked_dotenv(self: &Rc<Self>, picked: Picked) {
+        let problem = match picked {
+            Picked::Path(path) => {
+                // The vault may have been locked while the dialog was open.
+                if self.needs_open_vault() {
+                    return;
+                }
+                if self.job.borrow().is_some() {
+                    self.feedback(
+                        "Rusthorse was busy, so the file was not read. Choose it again.",
+                        true,
+                    );
+                    return;
+                }
+                self.submit(
+                    Request::DotenvNames { path: path.clone() },
+                    Pending::DotenvNames { path },
                 );
                 return;
-            };
-            s.submit(
-                Request::DotenvNames { path: path.clone() },
-                Pending::DotenvNames { path },
-            );
-        });
+            }
+            Picked::NotLocal => "Rusthorse imports only from a local file with a UTF-8 path.",
+            Picked::Nothing => {
+                "The file dialog gave no file. In a terminal, `rusthorse import dotenv FILE` \
+                 imports one."
+            }
+        };
+        self.feedback(problem, true);
     }
 
     /// The window shows which names exist only when the vault is open.
@@ -111,8 +129,17 @@ impl Manager {
                 "Unlock the vault first: the import window marks the names that already exist.",
                 true,
             );
+            return true;
         }
-        !open
+        if !self.listed.get() && self.job.borrow().is_none() {
+            self.feedback(
+                "The entries are not listed, so the import window could not mark the names \
+                 that already exist. Refresh first.",
+                true,
+            );
+            return true;
+        }
+        false
     }
 
     /// Choose keyring items to import.

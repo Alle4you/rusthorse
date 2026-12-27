@@ -2,6 +2,7 @@
 //! never its child: Start agent asks systemd to start the service.
 
 mod connection;
+mod file_dialog;
 mod model;
 mod window;
 

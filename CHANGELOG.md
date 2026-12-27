@@ -395,6 +395,15 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
 
 ### Fixed
 
+- **The manager's file dialogs open again on newer desktops**: with a recent
+  GTK (seen from 4.18.5) and a desktop portal, **Choose…** (backup and
+  restore) and **From a .env file…** did nothing. The portal refuses a program
+  it cannot inspect, which the manager is on purpose, and GTK did not say so.
+  The manager now opens GTK's own dialog, without the portal.
+- **Importing after a lock**: when the vault was locked, or its entries were
+  still being listed, while you chose a `.env` file or the agent asked you,
+  the import window could mark existing names as new, or the choice was lost
+  without a word. The manager now says what happened.
 - **The manager forgets the names of the groups when the vault locks**: the
   group filter kept them until the next unlock.
 - The audit log's name is synced, not only its data: before each record,

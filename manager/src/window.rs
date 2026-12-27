@@ -19,6 +19,7 @@ use rusthorse::protocol::{
 use rusthorse::settings::{Key, Source};
 
 use crate::connection::{Failure, Job};
+use crate::file_dialog::{Picked, Start, choose_file};
 use crate::model::{
     self, Chosen, Form, GrantRow, HISTORY_FILTERS, HistoryCounts, HistoryFilter, HistoryRow, Tone,
     ValueMode,
@@ -92,6 +93,8 @@ pub(crate) struct Manager {
     /// current request was waiting: a value, a list or an "unlocked" status
     /// it returns is older than that lock and is not used.
     lock_seen: Cell<bool>,
+    /// Whether `entries` is the open vault's list.
+    listed: Cell<bool>,
     closed: Cell<bool>,
     filling: Cell<bool>,
     search: gtk::SearchEntry,
@@ -932,6 +935,7 @@ impl Manager {
             epoch: Cell::new(0),
             poll_epoch: Cell::new(0),
             lock_seen: Cell::new(false),
+            listed: Cell::new(false),
             closed: Cell::new(false),
             filling: Cell::new(false),
             search,
@@ -2078,6 +2082,7 @@ impl Manager {
             }
             Ok(Response::Entries { entries }) => {
                 *self.entries.borrow_mut() = entries;
+                self.listed.set(true);
                 self.populate_groups();
                 self.populate_rows();
             }
@@ -2089,6 +2094,14 @@ impl Manager {
                 drop(value);
                 self.feedback(
                     "The vault was locked while the agent was asking you, so the value was neither shown nor copied.",
+                    true,
+                );
+            }
+            // The import window marks the names that exist, and the entries
+            // were cleared.
+            Ok(Response::KeyringItems { .. } | Response::Names { .. }) if self.lock_seen.get() => {
+                self.feedback(
+                    "The vault was locked while the agent was asking you. Unlock it and choose again.",
                     true,
                 );
             }
@@ -2335,6 +2348,7 @@ impl Manager {
     fn clear_entries(&self) {
         // The history names entries too.
         self.clear_history();
+        self.listed.set(false);
         self.entries.borrow_mut().clear();
         self.row_groups.borrow_mut().clear();
         self.selected.borrow_mut().take();
@@ -3221,9 +3235,8 @@ impl Manager {
             choose: "Choose the folder and the file name of the backup",
             not_local: "Rusthorse backs up only to a local file with a UTF-8 path.",
             submit: "Back up",
-            dialog: |typed, window, chosen| {
-                backup_dialog(typed).save(Some(window), gio::Cancellable::NONE, chosen);
-            },
+            choose_title: "Save the backup as",
+            start: backup_start,
             request: |path| Request::Backup { path },
         });
     }
@@ -3241,9 +3254,8 @@ impl Manager {
             choose: "Choose the backup file to restore",
             not_local: "Rusthorse restores only a local file with a UTF-8 path.",
             submit: "Restore…",
-            dialog: |typed, window, chosen| {
-                restore_dialog(typed).open(Some(window), gio::Cancellable::NONE, chosen);
-            },
+            choose_title: "Choose the backup",
+            start: |typed| Start::Open(typed),
             request: |path| Request::Restore { path },
         });
     }
@@ -3284,21 +3296,12 @@ impl Manager {
             };
             let row = row.clone();
             let shown = shown.clone();
-            let chosen = move |result: Result<gio::File, glib::Error>| {
-                // Cancelled or dismissed: the path stays as it was.
-                let Ok(file) = result else { return };
-                let (Some(row), Some(shown)) = (row.upgrade(), shown.upgrade()) else {
-                    return;
-                };
-                match file.path().and_then(|p| p.to_str().map(String::from)) {
-                    Some(chosen) => {
-                        row.set_text(&chosen);
-                        shown.set_text("");
-                    }
-                    None => shown.set_text(form.not_local),
+            // Cancelled, it answers nothing: the path stays as it was.
+            choose_file(&w, form.choose_title, (form.start)(&typed), move |picked| {
+                if let (Some(row), Some(shown)) = (row.upgrade(), shown.upgrade()) {
+                    form.picked(picked, &row, &shown);
                 }
-            };
-            (form.dialog)(&typed, &w, Box::new(chosen));
+            });
         });
         let header = adw::HeaderBar::builder()
             .show_end_title_buttons(false)
@@ -3359,42 +3362,37 @@ struct FileForm {
     /// Shown when the file chosen is not a local one.
     not_local: &'static str,
     submit: &'static str,
-    /// Open the file dialog, which starts at the path typed.
-    dialog: fn(&str, &adw::Window, FileChosen),
+    /// The file dialog's title, and where it starts, given the path typed.
+    choose_title: &'static str,
+    start: fn(&str) -> Start<'_>,
     request: fn(String) -> Request,
 }
 
-type FileChosen = Box<dyn FnOnce(Result<gio::File, glib::Error>)>;
-
-/// The file dialog of **Create verified backup**: it starts at the path in
-/// the form when that is absolute, or offers a name with today's date, as
-/// the installation guide's example does.
-fn backup_dialog(typed: &str) -> gtk::FileDialog {
-    let dialog = gtk::FileDialog::builder()
-        .title("Save the backup as")
-        .modal(true)
-        .build();
-    let typed = std::path::Path::new(typed);
-    if typed.is_absolute() && typed.file_name().is_some() {
-        dialog.set_initial_file(Some(&gio::File::for_path(typed)));
-    } else {
-        dialog.set_initial_name(Some(&backup_name(glib::DateTime::now_local().ok())));
+impl FileForm {
+    /// Take what the file dialog gave: its path in `row`, or in `shown` why
+    /// there is none.
+    fn picked(&self, picked: Picked, row: &adw::EntryRow, shown: &gtk::Label) {
+        shown.set_text(match &picked {
+            Picked::Path(path) => {
+                row.set_text(path);
+                ""
+            }
+            Picked::NotLocal => self.not_local,
+            Picked::Nothing => {
+                "The file dialog gave no file. Type the file's absolute path instead."
+            }
+        });
     }
-    dialog
 }
 
-/// The file dialog of **Restore a backup**: it starts at the path in the
-/// form when that is absolute.
-fn restore_dialog(typed: &str) -> gtk::FileDialog {
-    let dialog = gtk::FileDialog::builder()
-        .title("Choose the backup")
-        .modal(true)
-        .build();
-    let typed = std::path::Path::new(typed);
-    if typed.is_absolute() && typed.file_name().is_some() {
-        dialog.set_initial_file(Some(&gio::File::for_path(typed)));
+/// The file dialog of **Create verified backup** starts at the path in the
+/// form when that is absolute, or offers a name with today's date, as the
+/// installation guide's example does.
+fn backup_start(typed: &str) -> Start<'_> {
+    Start::Save {
+        path: typed,
+        name: backup_name(glib::DateTime::now_local().ok()),
     }
-    dialog
 }
 
 /// The name the file dialog of a backup offers: `rusthorse-` and the date

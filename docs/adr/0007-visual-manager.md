@@ -172,6 +172,18 @@ Disable core dumps and mark the manager non-dumpable before GTK starts; this
 does not protect its screen from X11 or its accessibility tree. A reveal
 authorizes this extra exposure, as it does with the CLI.
 
+(Added on 2026-12-27.) A non-dumpable process cannot use the desktop portal:
+the portal reads `/proc/<pid>/root` of who asks and refuses when it cannot.
+The manager's file dialogs are therefore GTK's own (`gtk::FileChooserDialog`,
+deprecated but in every GTK 4), in its own process, and not
+`gtk::FileDialog`, which asks the portal and, refused, shows nothing and
+never answers (seen with GTK 4.18.5, 4.20.1 and 4.22.4; up to 4.16 it falls
+back to GTK's own dialog). Becoming dumpable while a file dialog is
+open was not considered further: a revealed value's copies can remain in
+memory that cannot be wiped reliably. Nor were portals turned off for the
+whole process: GTK's function for it needs 4.18, and the environment variable
+would have to be set before the program starts.
+
 #### Copy
 
 Copy sends a `reveal` with purpose `copy`; the agent's dialog asks "Copy the

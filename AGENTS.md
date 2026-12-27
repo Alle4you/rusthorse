@@ -328,6 +328,7 @@ present and capture only its window, in a dark and a light theme
 | `src/settings.rs` | The agent's settings, their bounds and their file (`agent.toml`, ADR 0007 §3) |
 | `src/keyring.rs`, `src/import.rs` | Imports the agent reads: GNOME Keyring (and a fake one for tests), `.env` parsing, batches (ADR 0012) |
 | `manager/src/import_window.rs` | The manager's import windows |
+| `manager/src/file_dialog.rs` | The manager's file dialogs: GTK's own, never the desktop portal's, which refuses a non-dumpable process |
 | `src/protocol.rs`, `src/client.rs` | Wire format, client side |
 | `src/main.rs` | The CLI |
 | `src/generate.rs`, `src/paths.rs`, `src/util.rs` | Random values; default file locations; small shared helpers |

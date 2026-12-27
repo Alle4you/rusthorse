@@ -746,6 +746,17 @@ once the command has started, as before. The dialog closes without telling
 the human why. None of this bypasses an approval: what runs or changes is
 what the human allowed.
 
+### L27 — The manager's file dialog reads the start of some files
+
+GTK's file dialog runs in the manager's process. For each file it lists whose
+name does not say its type — `.env` files are among them — GIO reads up to
+the first 16 KiB to find the type, for the icon, before the human has
+approved anything. The manager's code never gets these bytes, does not show
+them and sends nothing of them; a trace can remain in its memory, which is
+non-dumpable, until it is reused. The files are ones that any program of the
+user (A1) can read. `rusthorse import dotenv FILE` avoids it
+([ADR 0012](adr/0012-import-read-by-the-agent.md), note of 2026-12-27).
+
 ## 8. Running AI agents in isolation
 
 To make Rusthorse resist a hostile requester (A2), deny the AI everything that
@@ -875,6 +886,7 @@ those uses, with L3–L5 ([ADR 0013](adr/0013-credential-broker.md#scope-amendme
 | 2026-11-20 | "Why Rusthorse, not just KeePassXC": the comparison and its links, reviewed by Gemini and Codex (AI-assisted). | Gemini checked 53 statements: 46 confirmed and seven corrected. Codex: not ready with WHY01–WHY17 (WHY04 and WHY12 medium, fifteen low); then not ready with WHY18–WHY19 low; all corrected, then ready. Documentation only; see the entry of this date below. |
 | 2026-12-26 | "Allow for N" and remembered approvals removed, by the maintainer's decision ([ADR 0014](adr/0014-no-remembered-approvals.md)); reviewed by Codex (AI-assisted). | Codex: not ready with REM01–REM15 (REM01–REM03 medium, twelve low), none in how a run is approved; all corrected. Its check of the corrections: not ready with REM03 still open and REM16–REM21 low; corrected, then ready, with REM22–REM23 low, also corrected; see the entry of this date below. |
 | 2026-12-26 | `restore`, written again from scratch: an independent review by a second instance of the implementing model (AI-assisted), Gemini's review, the checks and 37 mutations. | First review: RB01 and RB02 medium and RB03–RB13 low, fixed. **Codex did not review it as first written:** the service refused the request three times, and the maintainer accepted a review by Gemini instead, for this change only. Codex reviewed its integration with the removal above: not ready with INT01–INT07 (three medium), corrected; then ready, with INT08–INT12 low, corrected in the documents. Gemini (`gemini-4-neon-high`): not ready; nine medium (one rejected) and ten low, dispositions below. Confirmation: ready, no medium or higher finding left; two low. |
+| 2026-12-27 | The manager's file dialogs without the desktop portal (a fault the maintainer reported after installing the package on Linux Mint 27). | The portal refuses the non-dumpable manager; its dialogs are GTK's own now. One review by Codex: not ready, with three medium findings and six low ones; eight fixed or corrected, one medium documented as a limit (L27). **The fixes have no independent review:** Codex's second review was blocked by its provider and delivered nothing, and the maintainer accepted the commit without another. See below. |
 
 Findings of the 2026-10-31 review and what was done:
 
@@ -6150,3 +6162,72 @@ findings, corrected in the documents only; it did not see that text.
 | INT12: the steps for a forgotten password name the default path, which may not be the vault's | Low | They say to check `rusthorse status` first. |
 
 Removing the new check of INT04 makes its test fail.
+
+**2026-12-27 — The manager's file dialogs without the desktop portal.**
+
+The maintainer reported that **Choose…**, in **Restore a backup…**, opened
+nothing. The package had been built from `252e740` and installed on Linux
+Mint 27 (GTK 4.22.4, xdg-desktop-portal 1.21.1, Cinnamon on X11).
+
+**Cause.** The manager is non-dumpable, so that the user's other programs
+cannot read its memory (ADR 0007 §2). The portal identifies who asks
+through `/proc/<pid>/root`, which it then cannot open, and refuses with
+`AccessDenied`. `gtk::FileDialog` asks the portal. Refused, GTK 4.12.3, 4.14.5 and 4.16.3
+fall back to GTK's own dialog; 4.18.5, 4.20.1 and 4.22.4 show nothing and do
+not call back. So the manager,
+which besides took every error for a cancelled dialog, had nothing to report.
+The widget tests ran without a portal, and the process under test is not
+non-dumpable. The review of 2026-11-11 had recorded that a real portal was
+not verified.
+
+**Reproduced** on a virtual display and a private session bus, with the
+installed portal and its GTK backend, and the published code: each of the
+three buttons (backup, restore, `.env`) sent the portal its request and
+opened nothing; with `GDK_DEBUG=no-portals` the dialog opened. A call that
+differs only in `PR_SET_DUMPABLE` was accepted from a dumpable process and
+refused from one that is not. With a stand-in portal that refuses, or never
+answers, `gtk::FileDialog` called back only when the application cancelled
+it.
+
+**Change.** `manager/src/file_dialog.rs` opens GTK's own dialog
+(`gtk::FileChooserDialog`), in the manager's process, for the three. The
+manager stays non-dumpable, and nothing changes in the agent or the protocol.
+A dialog that gives no file, or one that is not local, now has a message; a
+cancelled one still has none. With the same real portal, the three dialogs
+opened and no request for a file reached it.
+
+**Tests.** `file_dialogs_do_not_need_the_portal` serves a portal that refuses,
+opens the manager's three dialogs without a request for a file to it, and
+then shows that it would have seen one, by `gtk::FileDialog`. Eighteen
+mutations of the change, on a copy, each made a test fail; in a first round of
+eleven, one had survived (a cancelled dialog taken for an answer), and the
+test now cancels with another file chosen.
+
+**Not covered.** The CI's runner itself. The labels of the dialog's buttons in
+the user's language were looked at by hand, in Portuguese. The portal also
+refuses the manager's other requests, such as the desktop's light or dark
+preference; libadwaita then takes it from elsewhere or uses its default, as
+before this change.
+
+**Review** (Codex, adversarial, of the uncommitted change; it ran the tests
+with GTK 4.12.3, 4.14.5, 4.16.3, 4.18.5, 4.20.1 and 4.22.4). Verdict: not
+ready.
+
+| Finding | Disposition |
+|---|---|
+| Medium — the new test required `gtk::FileDialog` to show nothing once refused; up to GTK 4.16, as in the CI, it shows GTK's own dialog | **Fixed:** the manager's dialogs come first and must ask the portal for nothing; `gtk::FileDialog` comes last, and is only required to ask. |
+| Medium — GTK's dialog reads the start of files such as `.env`, for their icon, before any approval; ADR 0012 and the manager's guide said otherwise | **Documented, not fixed:** L27, and a note in ADR 0012. The dialog has no option against it (another MIME database does not prevent it either). It was so before this change wherever the dialog ran in the manager. |
+| Medium — the vault locked, or its entries being listed, while a `.env` file was chosen: existing names were shown as new, or the choice was dropped without a word. Older than this change | **Fixed:** checked again once the file is chosen, and names or keyring items that come after a lock are not shown; each case has a message. |
+| Low — a unit test could start GVfs in the developer's session | **Fixed:** it uses GIO's local VFS. |
+| Low — a `TMPDIR` with `&` broke the test's bus configuration | **Fixed:** the test needs no service directory. |
+| Low — with file names in another encoding, a typed UTF-8 name came back changed | **Fixed**, and tested. |
+| Low — a form closed by the program left its file dialog open. Older than this change | **Fixed**, and tested. |
+| Low — the dialog's buttons were not in the user's language | **Fixed:** the labels come from GTK's catalogue. No automated test. |
+| Low — these documents blurred the GTK versions and claimed more than the test shows | **Corrected.** |
+
+**Not reviewed:** the fixes above. Codex's second review was blocked by its
+provider's content filter and delivered nothing; no other reviewer looked at
+them. On 2026-12-27 the maintainer accepted the commit as it is, for this
+change only. They had been told of the medium finding that is documented and
+not fixed (L27); their answer was about the missing review, not about that
+finding.

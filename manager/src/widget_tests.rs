@@ -93,9 +93,7 @@ fn button(root: &impl IsA<gtk::Widget>, text: &str) -> gtk::Button {
         .unwrap_or_else(|| panic!("button missing: {text}"))
 }
 
-/// The file dialog open now, if any: GTK's own, as no portal serves the
-/// tests' session bus. (GtkFileDialog shows it through the older file
-/// chooser API, deprecated for applications.)
+/// The file dialog open now, if any: GTK's own (`file_dialog`).
 #[allow(deprecated)]
 fn open_file_chooser() -> Option<gtk::FileChooserDialog> {
     gtk::Window::list_toplevels().into_iter().find_map(|w| {
@@ -160,9 +158,10 @@ fn settled(chooser: &gtk::FileChooserDialog) {
     drain();
 }
 
-/// In the file dialog, go to `file`'s folder, type its name and click Save.
+/// In the file dialog, go to `file`'s folder.
 #[allow(deprecated)]
-fn save_as(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
+#[track_caller]
+fn go_to_folder_of(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
     settled(chooser);
     chooser
         .set_current_folder(Some(&gio::File::for_path(file.parent().unwrap())))
@@ -170,6 +169,12 @@ fn save_as(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
     let folder = file.parent().map(PathBuf::from);
     spin_until(|| chooser.current_folder().and_then(|f| f.path()) == folder);
     settled(chooser);
+}
+
+/// In the file dialog, go to `file`'s folder, type its name and click Save.
+#[allow(deprecated)]
+fn save_as(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
+    go_to_folder_of(chooser, file);
     chooser.set_current_name(file.file_name().unwrap().to_str().unwrap());
     button(chooser, "_Save").emit_clicked();
 }
@@ -379,6 +384,13 @@ fn snapshot_window(window: &impl IsA<gtk::Window>, name: &str) {
 /// fails while `$HOME/systemctl.fails` exists, hangs while
 /// `$HOME/systemctl.hangs` does): no test starts a real service.
 fn on_xvfb(name: &str) -> bool {
+    on_xvfb_with(name, false)
+}
+
+/// [`on_xvfb`]; with `portal`, GTK may ask a desktop portal on that session,
+/// which the test must serve itself ([`FakePortal`]): the session knows the
+/// name, since GTK asks no portal otherwise, and a program that only fails.
+fn on_xvfb_with(name: &str, portal: bool) -> bool {
     if std::env::var_os("RUSTHORSE_MANAGER_XVFB_CHILD").is_some() {
         return true;
     }
@@ -445,6 +457,12 @@ fn on_xvfb(name: &str) -> bool {
     .stdout(log.try_clone().unwrap())
     .stderr(log)
     .process_group(0);
+    if portal {
+        // Whatever this GTK does by default.
+        cmd.env("GDK_DEBUG", "portals");
+        // The typed names are UTF-8 all the same.
+        cmd.env("G_FILENAME_ENCODING", "ISO-8859-1");
+    }
     if let Some(path) = std::env::var_os("MANAGER_TEST_SCREENSHOTS") {
         cmd.env("MANAGER_TEST_SCREENSHOTS", path);
     }
@@ -2011,6 +2029,10 @@ fn fake_answer(state: &Mutex<FakeState>, request: &serde_json::Value) -> (Respon
                 message: "settings changed".into(),
             }
         }
+        "dotenv_names" => Response::Names {
+            names: vec!["FAKE_KEY".into()],
+            empty: vec![],
+        },
         "revoke_grant" if s.refuse_revoke.is_some() => Response::Error {
             code: ErrorCode::NotFound,
             message: s.refuse_revoke.clone().unwrap_or_default(),
@@ -3716,5 +3738,277 @@ fn command_templates() {
             .collect();
         assert!(stale.is_empty(), "{page}: {stale:#?}");
     }
+    s.window.close();
+}
+
+/// The desktop portal's name on the session bus.
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
+/// A desktop portal that refuses to open a file dialog, as the real one does
+/// for a non-dumpable process, and counts how often it was asked.
+struct FakePortal(Arc<std::sync::atomic::AtomicUsize>);
+
+impl FakePortal {
+    /// Serve it from a thread and a connection of its own: GTK's calls block
+    /// this one. The thread exists only in this test's subprocess.
+    fn serve() -> Self {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (ready, is_ready) = mpsc::channel();
+        std::thread::spawn(move || {
+            let context = glib::MainContext::new();
+            context
+                .with_thread_default(|| {
+                    let bus = gio::DBusConnection::for_address_sync(
+                        &std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(),
+                        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                            | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+                        None,
+                        gio::Cancellable::NONE,
+                    )
+                    .unwrap();
+                    let node = gio::DBusNodeInfo::for_xml(
+                        "<node><interface name='org.freedesktop.portal.FileChooser'>\
+                         <method name='OpenFile'><arg type='s' direction='in'/>\
+                         <arg type='s' direction='in'/><arg type='a{sv}' direction='in'/>\
+                         <arg type='o' direction='out'/></method>\
+                         <method name='SaveFile'><arg type='s' direction='in'/>\
+                         <arg type='s' direction='in'/><arg type='a{sv}' direction='in'/>\
+                         <arg type='o' direction='out'/></method>\
+                         <property name='version' type='u' access='read'/>\
+                         </interface></node>",
+                    )
+                    .unwrap();
+                    let chooser = node
+                        .lookup_interface("org.freedesktop.portal.FileChooser")
+                        .unwrap();
+                    bus.register_object("/org/freedesktop/portal/desktop", &chooser)
+                        .method_call(move |_, _, _, _, _, _, call| {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            call.return_dbus_error(
+                                "org.freedesktop.DBus.Error.AccessDenied",
+                                "Portal operation not allowed: Unable to open /proc/1/root",
+                            );
+                        })
+                        .property(|_, _, _, _, _| 4u32.to_variant())
+                        .build()
+                        .unwrap();
+                    bus.call_sync(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus",
+                        "RequestName",
+                        Some(&(PORTAL, 0u32).to_variant()),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        5000,
+                        gio::Cancellable::NONE,
+                    )
+                    .unwrap();
+                    ready.send(()).unwrap();
+                    glib::MainLoop::new(Some(&context), false).run();
+                })
+                .unwrap();
+        });
+        is_ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        Self(asked)
+    }
+
+    fn asked(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The file dialogs open although the desktop portal refuses the manager, as
+/// it does outside the tests (the manager is non-dumpable), and do not ask
+/// it. GTK's `FileDialog`, last, does ask this portal.
+#[test]
+fn file_dialogs_do_not_need_the_portal() {
+    if !on_xvfb_with("file_dialogs_do_not_need_the_portal", true) {
+        return;
+    }
+    let portal = FakePortal::serve();
+    adw::init().expect("GTK only on Xvfb");
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("run/agent.sock");
+    let state = fake_state(false);
+    fake_agent(&socket, &state);
+    let app = adw::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let s = Manager::new(&app, socket);
+    s.window.present();
+    s.refresh();
+    settle(&s);
+    assert_eq!(s.pill.text(), "Unlocked");
+
+    let said = |w: &adw::Window, text: &str| texts(w).iter().any(|t| t.contains(text));
+    let file = dir.path().join("chosen.kdbx");
+    std::fs::write(&file, "fake").unwrap();
+    for (page_button, accept) in [
+        ("Create verified backup…", "_Save"),
+        ("Restore a backup…", "_Open"),
+    ] {
+        button(&s.window, page_button).emit_clicked();
+        let form = s.editor.borrow().as_ref().unwrap().clone();
+        let path = entry_rows(&form).remove(0);
+        // A folder that is not there does not keep the dialog from opening.
+        path.set_text("/nonexistent/folder/file.kdbx");
+        let chooser = file_chooser(&form);
+        assert!(chooser.is_modal());
+        button(&chooser, accept);
+        // Closed by the window manager, with another file chosen: as
+        // cancelled.
+        go_to_folder_of(&chooser, &file);
+        if accept == "_Save" {
+            #[allow(deprecated)]
+            chooser.set_current_name("other.kdbx");
+        } else {
+            mark_file(&chooser, &file);
+        }
+        spin_until(|| chooser_picks(&chooser).is_some());
+        chooser.close();
+        spin_until(|| open_file_chooser().is_none());
+        drain();
+        assert_eq!(path.text(), "/nonexistent/folder/file.kdbx");
+        assert!(!said(&form, "gave no file"));
+        // The file dialog does not outlive its form, although the manager
+        // still holds the form.
+        let chooser = file_chooser(&form);
+        form.close();
+        spin_until(|| !chooser.is_visible());
+        assert!(open_file_chooser().is_none());
+    }
+
+    // A name typed comes back with the same bytes, whatever encoding GLib
+    // was told that file names have.
+    button(&s.window, "Create verified backup…").emit_clicked();
+    let form = s.editor.borrow().as_ref().unwrap().clone();
+    let path = entry_rows(&form).remove(0);
+    let accented = dir.path().join("café.kdbx");
+    path.set_text(accented.to_str().unwrap());
+    let chooser = file_chooser(&form);
+    settled(&chooser);
+    assert_eq!(chooser_picks(&chooser).as_deref(), Some(accented.as_path()));
+    path.set_text("");
+    button(&chooser, "_Save").emit_clicked();
+    spin_until(|| path.text() == accented.to_str().unwrap());
+    form.close();
+    spin_until(|| open_file_chooser().is_none());
+
+    // The .env file's dialog opens over the main window, and the file chosen
+    // is sent to the agent.
+    button(&s.window, "From a .env file…").emit_clicked();
+    spin_until(|| open_file_chooser().is_some());
+    let chooser = open_file_chooser().unwrap();
+    assert_eq!(
+        chooser.transient_for().as_ref(),
+        Some(s.window.upcast_ref::<gtk::Window>())
+    );
+    // It starts at the recent files, which are in no folder to wait for.
+    #[allow(deprecated)]
+    chooser
+        .set_current_folder(Some(&gio::File::for_path(dir.path())))
+        .unwrap();
+    go_to_folder_of(&chooser, &file);
+    mark_file(&chooser, &file);
+    spin_until(|| chooser_picks(&chooser).as_deref() == Some(file.as_path()));
+    button(&chooser, "_Open").emit_clicked();
+    let sent = || {
+        let state = state.lock().unwrap();
+        let mut names = state
+            .requests
+            .iter()
+            .filter(|r| r["type"] == "dotenv_names");
+        names.next().map(|r| r["path"].clone())
+    };
+    spin_until(|| sent().is_some());
+    assert_eq!(sent().unwrap(), file.to_str().unwrap());
+    settle(&s);
+
+    // The vault locked meanwhile, or the manager busy: said, and not asked.
+    let asked = || {
+        let state = state.lock().unwrap();
+        let names = state.requests.iter();
+        names.filter(|r| r["type"] == "dotenv_names").count()
+    };
+    let choose = || s.picked_dotenv(Picked::Path("/fake/.env".into()));
+    let was = asked();
+    state.lock().unwrap().hold = Some("list");
+    s.refresh();
+    spin_until(|| state.lock().unwrap().held == 1);
+    choose();
+    assert!(s.message.text().contains("busy"), "{}", s.message.text());
+    state.lock().unwrap().hold = None;
+    settle(&s);
+    // Unlocked, but the entries could not be listed.
+    s.listed.set(false);
+    choose();
+    assert!(s.message.text().contains("not listed"));
+    s.refresh();
+    settle(&s);
+    assert!(s.listed.get());
+    // Locked while the agent asked: its answer is not shown.
+    state.lock().unwrap().hold = Some("dotenv_names");
+    choose();
+    spin_until(|| state.lock().unwrap().held == 1);
+    s.lock_seen.set(true);
+    state.lock().unwrap().hold = None;
+    settle(&s);
+    let text = s.message.text();
+    assert!(text.contains("locked while the agent was asking"), "{text}");
+    state.lock().unwrap().locked = true;
+    s.refresh();
+    settle(&s);
+    assert_eq!(s.pill.text(), "Locked");
+    assert!(!s.listed.get());
+    choose();
+    assert!(s.message.text().contains("Unlock the vault first"));
+    assert_eq!(asked(), was + 1);
+
+    // A dialog that gave no usable file says so, and what to do instead.
+    for (picked, says) in [
+        (Picked::NotLocal, "only from a local file"),
+        (Picked::Nothing, "rusthorse import dotenv FILE"),
+    ] {
+        s.picked_dotenv(picked);
+        assert!(s.message.text().contains(says), "{}", s.message.text());
+        assert!(s.message.has_css_class("error"));
+    }
+    let (row, shown) = (adw::EntryRow::new(), gtk::Label::new(None));
+    row.set_text("/as/it/was");
+    for (picked, says) in [
+        (Picked::NotLocal, "not local"),
+        (Picked::Nothing, "Type the file's absolute path"),
+    ] {
+        FileForm {
+            title: "",
+            group: "",
+            text: "",
+            icon: "",
+            tooltip: "",
+            choose: "",
+            not_local: "not local",
+            submit: "",
+            choose_title: "",
+            start: |typed| Start::Open(typed),
+            request: |path| Request::Restore { path },
+        }
+        .picked(picked, &row, &shown);
+        assert!(shown.text().contains(says), "{}", shown.text());
+        assert_eq!(row.text(), "/as/it/was");
+    }
+
+    // None of that asked the portal. GTK's `FileDialog` does: this test
+    // would have seen it.
+    assert_eq!(portal.asked(), 0, "the portal was asked");
+    let cancel = gio::Cancellable::new();
+    let answered = Rc::new(Cell::new(false));
+    let done = Rc::clone(&answered);
+    gtk::FileDialog::new().open(Some(&s.window), Some(&cancel), move |_| done.set(true));
+    spin_until(|| portal.asked() == 1);
+    cancel.cancel();
+    spin_until(|| answered.get());
     s.window.close();
 }

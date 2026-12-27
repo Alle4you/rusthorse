@@ -926,7 +926,9 @@ its own dialog.
   The manager shows no broker profile and edits none: there are none.
 - **Memory.** Values live in zeroizing buffers in Rust; GTK's own copies
   are emptied when no longer needed but cannot be wiped reliably, and a
-  copied value is out of reach. The process is non-dumpable.
+  copied value is out of reach. The process is non-dumpable, so the desktop
+  portal refuses it; its file dialogs are GTK's own
+  (`manager/src/file_dialog.rs`).
 
 ## Native package
 

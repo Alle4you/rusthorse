@@ -100,6 +100,19 @@ not be another place that holds secrets.
    `import_from` per batch and summarises what was imported, refused and
    uncertain, as the CLI does.
 
+(Added on 2026-12-27.) One exception to "no client holds the values", which
+has existed since the manager could choose a `.env` file: a file dialog that
+runs in the manager's process, as GTK's own does, asks GIO for the type of
+each file it lists, to choose its icon. When the name does not say the type,
+as for `.env`, GIO reads up to the first 16 KiB of the file into a buffer of
+its own and keeps only the type. This happens for the folder shown, before
+any approval. The manager's code does not get these bytes, shows nothing of
+them and sends them nowhere, but a trace of them can remain in its memory
+(which is non-dumpable) until it is reused. Any program of the user can read
+such a file itself. GTK's file dialog has no option against this, and a file
+browser of the manager's own was judged not worth its code. To avoid it, use
+`rusthorse import dotenv FILE` in a terminal.
+
 ## Alternatives considered
 
 - **The manager reads the sources (ADR 0007's M3).** Less protocol, but the

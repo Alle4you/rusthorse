@@ -523,7 +523,12 @@ names; the window then lists them, with what each would become:
 
 **Import N** sends the names in batches, one dialog each: the agent reads
 the values itself — from the keyring or the file — and its dialog says
-where; for keyring items, each entry next to the item it comes from. The window never holds a value. When a batch fails, the message says
+where; for keyring items, each entry next to the item it comes from. No
+value is sent to the window or shown in it. (The file dialog that chooses the
+`.env` file is GTK's: to choose icons, it reads the first bytes of the files
+it lists whose names do not say their type, `.env` files among them, and
+forgets them; see [ADR 0012](adr/0012-import-read-by-the-agent.md).) When a
+batch fails, the message says
 which batches were imported and whether that one was not imported or may
 have been (look at the entries before importing again). Follow the
 [migration steps](installation.md#migrating-existing-secrets): one item
@@ -614,7 +619,9 @@ the new password in its own dialogs. The manager never receives them.
 
 ## Security notes
 
-- The manager is non-dumpable and keeps values in buffers that are wiped;
+- The manager is non-dumpable (so its file dialogs are GTK's own: the desktop
+  portal refuses a process it cannot inspect) and keeps values in buffers
+  that are wiped;
   GTK's own copies (labels) are emptied when no longer needed but cannot be
   wiped reliably, and on X11 other programs of your session can capture
   windows. A copied value is out of Rusthorse's hands (see the note above).
@@ -636,11 +643,13 @@ again under `xvfb-run` with a private D-Bus session, a UTF-8 locale and a
 private runtime directory — never on your display. Nothing can be activated
 on that session, and GVfs, the accessibility bus, the settings portal and
 Mesa's shader cache are turned off, so that no desktop service starts for
-the tests, outlives them or writes into their directory. The main widget test
+the tests, outlives them or writes into their directory. (One test serves a
+stand-in for the desktop portal itself, which refuses, as the real one does:
+the file dialogs must open without it.) The main widget test
 starts a real agent in the test process, on a fake vault, socket and audit
-log, with scripted dialogs; it drives the window (the backup's file dialog
-is GTK's own there, as no portal serves that session), reads the clipboard
-with `xclip` as another program would, and focuses windows with `xdotool`.
+log, with scripted dialogs; it drives the window and its file dialogs, reads
+the clipboard with `xclip` as another program would, and focuses windows with
+`xdotool`.
 Missing tools (`xvfb-run`, `dbus-run-session`, `xclip`, `xdotool`) make it
 fail rather than pass untested. It also checks that the History page shows the
 unlock that agent recorded. The Grants page, the History page, the Settings
