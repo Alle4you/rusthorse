@@ -59,6 +59,10 @@
   them in. No code of the agent, the vault or the CLI changes; the manager's
   page of remembered approvals and its Edit form now say this instead of
   announcing a later version.
+- Amended: 2026-12-26 — Remembered approvals were removed altogether
+  ([ADR 0014](0014-no-remembered-approvals.md)): the `remember` setting of
+  section 3 and the page and count of section 4 are gone, and a `remember`
+  key in the settings file is ignored.
 
 ## Context
 

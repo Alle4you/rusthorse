@@ -11,7 +11,7 @@ supersedes the old one, which is marked as such.
 | [0002](0002-agent-mediated-execution.md) | The agent, not the client, runs approved commands | Accepted |
 | [0003](0003-agent-side-dialogs.md) | Approvals are dialogs shown by the agent | Accepted |
 | [0004](0004-native-distribution.md) | Native binary and systemd user service, no Flatpak | Accepted |
-| [0005](0005-remembered-approvals-opt-in.md) | Remembered approvals are opt-in and bound to the vault generation | Accepted |
+| [0005](0005-remembered-approvals-opt-in.md) | Remembered approvals are opt-in and bound to the vault generation | Superseded by [0014](0014-no-remembered-approvals.md) |
 | [0006](0006-own-dialog-program.md) | Rusthorse's own dialog program replaces zenity | Accepted |
 | [0007](0007-visual-manager.md) | A visual manager that remains a client of the agent | Accepted |
 | [0008](0008-entry-kinds.md) | Entry kinds, and an API key's endpoint for `run` | Accepted |
@@ -20,6 +20,7 @@ supersedes the old one, which is marked as such.
 | [0011](0011-first-start-from-the-manager.md) | The first start happens in the manager; the agent creates the vault | Accepted |
 | [0012](0012-import-read-by-the-agent.md) | Imports are read by the agent, and the manager can start them | Accepted |
 | [0013](0013-credential-broker.md) | A credential broker: approved programs get a grant, not the secret | Accepted |
+| [0014](0014-no-remembered-approvals.md) | Approvals are never remembered | Accepted |
 
 ## Writing a new ADR
 

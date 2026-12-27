@@ -98,10 +98,10 @@ not a secret and is not redacted.
   (`GH_TOKEN`, `PGPASSWORD`, `OPENAI_API_KEY`). Other processes can see
   command-line arguments.
 - Each run asks the human once, so put all the work that needs the secret
-  into one command. (A locked vault asks for the master password first. If
-  the human turned on remembered approvals, an identical run may not ask at
-  all.) Before you run it, tell the human in one line what it does and which
-  secret it uses, so they recognise the dialog.
+  into one command: running the same one again asks again. (A locked vault
+  asks for the master password first.) Before you run it, tell the human in
+  one line what it does and which secret it uses, so they recognise the
+  dialog.
 - The dialog shows the command line, the program, the directory, the
   secrets, and the variables that name where the program connects
   (`*_URL`, `*_HOST`, …). It warns about proxies, certificate settings and

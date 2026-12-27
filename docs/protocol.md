@@ -4,7 +4,7 @@ This is the protocol between clients and the Rusthorse agent. The `rusthorse`
 CLI is the reference client; this document is for anyone writing another one
 (a GUI, an editor plugin, a browser bridge).
 
-Protocol version: **11** (`PROTOCOL_VERSION` in
+Protocol version: **12** (`PROTOCOL_VERSION` in
 [`src/protocol.rs`](../src/protocol.rs)).
 
 | Version | Changes |
@@ -20,6 +20,7 @@ Protocol version: **11** (`PROTOCOL_VERSION` in
 | 9 | The broker without profiles or presets ([ADR 0013](adr/0013-credential-broker.md#the-broker-without-profiles-or-presets)): `broker_run_v2`, whose broker bindings each name their `destination` and whose `limits` set the grants' limits, with unknown fields refused. `broker_run` and `broker_edit` are gone (refused), and so are `EntryInfo.broker`, `EntryChanges.broker`, `"broker"` in `EntryChanges.clear` and `GrantInfo.preset`; `EntryChanges` refuses fields it does not know. `GrantInfo.destination` and `exited.unauthorized[].destination` mean the approved origin, no longer the profile's origin and base path; `GrantInfo.base_path` (optional) is new. A run through the broker is a new request rather than `broker_run` with more fields: a protocol-8 agent would accept that and ignore the destinations and the limits. |
 | 10 | The agent's settings ([ADR 0007, section 3](adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)): `configure` (see [Configure](#configure)) and `status.settings` (optional). For `configure`, every error other than `outcome_unknown` also means that the settings file was not replaced and no setting changed. |
 | 11 | The entry kind `ssh-key` ([ADR 0008, amended](adr/0008-entry-kinds.md#amendment-2026-11-10-the-kind-ssh-key)): a new value of `kind` (see [Entry kinds](#entry-kinds)). An agent of version 10 does not know it and a client of version 10 cannot read an entry that has it, so the version changed. |
+| 12 | Approvals are never remembered ([ADR 0014](adr/0014-no-remembered-approvals.md)): `status.remembered_approvals`, `remember_secs` in `status.settings` and `remember_secs` in `configure` are gone. An agent of version 12 refuses a `configure` that names it, as any unknown field. |
 
 Clients should send `status` first and refuse to continue when
 `protocol_version` differs from theirs (the `rusthorse` CLI does). Versions
@@ -153,9 +154,10 @@ data frame:     | 1 | length: 31 bits | channel: 1 byte | data: length-1 bytes |
   changed stay ended (a protection, like `lock` and `revoke_grant`,
   carried out once decided; the vault stays locked), and a run's grants
   are entered in the registry, which the next check ends before any is
-  recorded or started. The human's answer stands too: an "Allow for N"
-  given as the requester left is remembered, and an approval postpones
-  the idle lock (`allowed_for_…`, then `aborted`). A close
+  recorded or started. The human's answer stands too: an approval
+  given as the requester left postpones the idle lock (`allowed_once`,
+  then `aborted`), except that of `configure`, which is not a use of the
+  vault. A close
   during an effect comes too late: the save, the backup or the creation of
   a vault is carried out, and names or a listing are put in an answer
   nobody reads — but a vault whose requester left while it was created is
@@ -329,8 +331,7 @@ given twice.
 (`notes` instead of `value` with `"notes": true`.) The purpose is the
 client's own statement: the agent cannot enforce it, the dialog labels it
 "Stated purpose (unverified)", and its warnings hold whatever the client
-does. An approval for one purpose is never remembered and never reused for
-another. Clients leave the field out when they have no purpose to state.
+does. An approval covers one request, never another purpose. Clients leave the field out when they have no purpose to state.
 
 ### Configure
 
@@ -342,7 +343,6 @@ are refused:
 | Field | Value |
 |---|---|
 | `idle_timeout_secs` | Lock after this many seconds without use: `0` (never), or 1 to 86400 |
-| `remember_secs` | How long "Allow for …" lasts in `run` dialogs: `0` (off), or 1 to 28800 |
 | `dialog_timeout_secs` | How long a dialog waits for an answer: 15 to 300 |
 | `lock_on_suspend` | Lock when the computer is about to sleep (bool) |
 | `lock_on_screen_lock` | Lock when the session is locked or its screensaver starts (bool) |
@@ -357,12 +357,11 @@ flag of `rusthorse agent` fixes (`status.settings` says which), or an agent
 started without a settings file. Otherwise the agent needs the vault
 unlocked — it asks for the master password first when it is locked — and
 asks the human in its own dialog, showing each old and new value and a
-warning for each change that protects less; there is no "Allow for…". It
+warning for each change that protects less. It
 records the human's answer in the audit log (`internal`, and nothing
 changed, if it cannot). After Allow, it acts only if the vault was not
 locked or changed meanwhile (`locked` otherwise, and nothing changed), then
-replaces the settings file, applies the change at once and forgets
-remembered approvals. A failure before the file is replaced is `internal`,
+replaces the settings file and applies the change at once. A failure before the file is replaced is `internal`,
 and nothing changed; once it is replaced, the change is applied, and a
 failure to sync its directory is `outcome_unknown`.
 
@@ -526,8 +525,7 @@ The agent puts the generated token in `var` and its own loopback base URL
 (`http://127.0.0.1:PORT` and the destination's base path) in `url_var`; the
 values the requester's `env` has for those variables are dropped. It adds
 `127.0.0.1` to both proxy-bypass variables. The requester cannot supply a
-token. Approval is never remembered, even when the agent was started with
-`--remember`. The broker's rules for the requests it forwards to the
+token. The broker's rules for the requests it forwards to the
 approved origin — the token presented in a header and replaced by the key,
 what is refused, forwarded and relayed — are in
 [ADR 0013](adr/0013-credential-broker.md#the-broker-without-profiles-or-presets).
@@ -594,7 +592,7 @@ a removed grant disappears; the manager may retain an ended row locally.
 ```json
 {
   "type": "status",
-  "protocol_version": 11,
+  "protocol_version": 12,
   "agent_version": "0.1.0",
   "vault": "/home/me/.local/share/rusthorse/vault.kdbx",
   "vault_exists": true,
@@ -602,7 +600,6 @@ a removed grant disappears; the manager may retain an ended row locally.
   "locked": false,
   "idle_timeout_secs": 900,
   "locks_in_secs": 812,
-  "remembered_approvals": 1,
   "agent_executable": "/home/me/.cargo/bin/rusthorse",
   "agent_executable_id": [66306, 1835012],
   "agent_executable_replaced": false,
@@ -619,10 +616,9 @@ a removed grant disappears; the manager may retain an ended row locally.
   "settings": {
     "file": "/home/me/.config/rusthorse/agent.toml",
     "idle_timeout_secs": {"value": 900, "source": "default"},
-    "remember_secs": {"value": 0, "source": "default"},
     "dialog_timeout_secs": {"value": 60, "source": "file"},
     "lock_on_suspend": {"value": true, "source": "default"},
-    "lock_on_screen_lock": {"value": false, "source": "flag"}
+    "lock_on_screen_lock": {"value": true, "source": "default"}
   }
 }
 ```
@@ -753,6 +749,13 @@ grants may have been revoked even when a later audit write fails.
 - Removing or changing the meaning of a field or of an error code —
   including what an error guarantees about the request's effects — or
   changing framing, bumps `PROTOCOL_VERSION`.
+- Protocol 12 removed `status.remembered_approvals` and `remember_secs`. A
+  client of protocol 12 refuses an agent of protocol 11 at its version
+  check, except `rusthorse status`, which warns and shows what it knows. A
+  client of protocol 11 refuses an agent of protocol 12 too, but less
+  clearly: it requires the removed fields, so it cannot read the agent's
+  status at all and says that a field is missing, or that it could not
+  understand the answer, before it compares versions.
 - Protocol 11 added the entry kind `ssh-key`. A client of protocol 11
   refuses an agent of protocol 10 at its version check; met after that
   check, an agent of protocol 10 refuses a request that names the kind,
@@ -770,7 +773,7 @@ grants may have been revoked even when a later audit write fails.
 
 ## Visual manager client
 
-`rusthorse-manager` uses the version-11 requests above, with the same approvals
+`rusthorse-manager` uses the version-12 requests above, with the same approvals
 as the CLI. It targets entries by UUID, sends `reveal` with purpose `show` or
 `copy` for its Show and Copy actions, sends `create_vault` when there is no
 vault yet, imports with `keyring_items`, `dotenv_names` and `import_from`, and

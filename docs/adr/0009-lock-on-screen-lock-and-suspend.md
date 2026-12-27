@@ -10,6 +10,9 @@
 - Amended: 2026-11-02, after review — how signals are trusted, a second
   connection per watcher for questions, the inhibitor taken on a thread of
   its own, what `status` reports, recovery on reconnecting.
+- Amended: 2026-12-26 — approvals are no longer remembered
+  ([ADR 0014](0014-no-remembered-approvals.md)), so a lock has none to
+  forget.
 
 ## Context
 

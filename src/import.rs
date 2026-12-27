@@ -90,7 +90,6 @@ pub fn approval(
         details,
         facts: Vec::new(),
         warnings: Vec::new(),
-        can_remember: false,
     }
 }
 

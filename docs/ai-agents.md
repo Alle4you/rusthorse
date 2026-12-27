@@ -141,7 +141,7 @@ beta `claude-code-20250219` alone drew that answer, with or without the
 broker): check the account, not Rusthorse. You approve each use; the
 automated tests use fake destinations and keys only.
 
-A grant is approved once and never remembered. Each admitted request,
+A grant is approved once, for one run. Each admitted request,
 including a retry, consumes one use; a stream holds a slot until it ends.
 Disable SDK retries where practical, and impose spending limits at the
 provider: a request count cannot bound the cost of one request.
@@ -204,14 +204,10 @@ Be especially careful with:
 - **`--no-redact`**. The output will contain the secret if the program prints
   it (a token for a broker binding).
 
-**Remembered approvals** ("Allow for N") are off by default. If you enable
-them (`rusthorse agent --remember 5m`, the `remember` setting in `agent.toml`,
-or the manager's **Settings** page), they skip the dialog for *identical*
-requests — same command line, program, directory, secrets, environment and
-vault state — but not for what the command reads: an agent can change a
-script, a config file or the command's input between runs. Enable them only
-for commands whose inputs you control, and use `rusthorse lock` when you step
-away. Remembering never applies to a run with `--broker`.
+**Each run asks**, also one identical to the last. If an agent asks too
+often, have it put the work that needs the secret into one command or
+script, or, for an HTTPS API, use `--broker`: one approval then covers the
+run's requests to the origin you approved.
 
 **Sandboxed agents.** If the AI agent runs in a sandbox (restricted network,
 read-only file system, container), remember that the command you approve is

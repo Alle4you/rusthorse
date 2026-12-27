@@ -57,6 +57,10 @@
   cover it ([Requests and responses](#requests-and-responses), step 1).
   The limit and the answer did not change.
 
+- Amended: 2026-12-26 — `--remember`, which a run with `--broker` never
+  offered, was removed for every run
+  ([ADR 0014](0014-no-remembered-approvals.md)).
+
 ## Context
 
 ### The problem

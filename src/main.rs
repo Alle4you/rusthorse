@@ -83,7 +83,7 @@ enum Command {
     },
     /// Unlock the vault (the agent asks for the master password).
     Unlock,
-    /// Lock the vault and forget remembered approvals.
+    /// Lock the vault.
     Lock,
     /// List entries (metadata only, never values).
     #[command(visible_alias = "ls")]
@@ -265,11 +265,6 @@ struct AgentArgs {
     /// 15m, or the settings file's.
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     idle_timeout: Option<Duration>,
-    /// Offer "Allow for DURATION" in run dialogs, approving identical requests
-    /// for that long without asking: `0` (off), or 1s to 8h. Off by default;
-    /// see docs/cli.md.
-    #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
-    remember: Option<Duration>,
     /// How long dialogs wait for an answer before denying: 15s to 5m.
     /// Default 2m, or the settings file's.
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
@@ -289,7 +284,6 @@ impl AgentArgs {
         let mut flags = settings::Layer::default();
         for (key, value) in [
             (Key::IdleTimeout, self.idle_timeout.map(Value::Duration)),
-            (Key::Remember, self.remember.map(Value::Duration)),
             (Key::DialogTimeout, self.dialog_timeout.map(Value::Duration)),
             (
                 Key::LockOnSuspend,
@@ -953,7 +947,7 @@ fn new_master_password() -> anyhow::Result<SecretString> {
             SecretString::new(rpassword::prompt_password("Repeat it: ")?),
         )
     } else {
-        let ui = DesktopUi::new(Duration::ZERO, Duration::from_secs(300));
+        let ui = DesktopUi::new(Duration::from_secs(300));
         let ask =
             |headline: &str, explanation: &str, field: &str| -> anyhow::Result<SecretString> {
                 // Asked by this process itself: no requester to watch.
@@ -1058,7 +1052,7 @@ fn run_agent(args: AgentArgs, socket: PathBuf) -> anyhow::Result<()> {
         settings: Some(sources),
         audit_fifo_waits: false,
     };
-    let ui = DesktopUi::new(effective.remember, effective.dialog_timeout);
+    let ui = DesktopUi::new(effective.dialog_timeout);
     let listener = Agent::bind(&config.socket)?;
     eprintln!(
         "rusthorse agent {} listening on {} (vault {}, settings {}, auto-lock {}, \
@@ -1095,6 +1089,18 @@ fn status(client: &Client, json: bool) -> anyhow::Result<u8> {
     let Response::Status(info) = check(client.call(&Request::Status)?)? else {
         bail!("unexpected response");
     };
+    // `status` answers whatever protocol the agent speaks: it is how one
+    // looks at an agent that no other command talks to. But this program
+    // knows only its own protocol's fields, and leaves others out.
+    if info.protocol_version != rusthorse::protocol::PROTOCOL_VERSION {
+        eprintln!(
+            "rusthorse: warning: the running agent speaks protocol {} but this rusthorse speaks \
+             {}: what follows may leave out settings that are in effect; restart the agent: \
+             `systemctl --user restart rusthorse-agent`",
+            info.protocol_version,
+            rusthorse::protocol::PROTOCOL_VERSION
+        );
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&info)?);
         return Ok(0);
@@ -1121,7 +1127,6 @@ fn status(client: &Client, json: bool) -> anyhow::Result<u8> {
         ),
         (false, None) => println!("state:      unlocked (auto-lock off)"),
     }
-    println!("remembered: {} approval(s)", info.remembered_approvals);
     if let Some(s) = &info.settings {
         println!("settings:   {}", printable(&s.file));
         for line in settings_lines(s) {
@@ -2735,8 +2740,8 @@ fn doctor(client: &Client) -> anyhow::Result<u8> {
 }
 
 /// The agent's settings as `rusthorse status` shows them, one per line:
-/// `Lock after inactivity: 15m (default)`, `Remembered approvals: off (set
-/// by --remember)`.
+/// `Lock after inactivity: 15m (default)`, `Dialog timeout: 1m (set by
+/// --dialog-timeout)`.
 fn settings_lines(info: &rusthorse::protocol::SettingsInfo) -> Vec<String> {
     use settings::{Key, Source, Value};
     let secs = |s: u64| Value::Duration(Duration::from_secs(s));
@@ -2745,11 +2750,6 @@ fn settings_lines(info: &rusthorse::protocol::SettingsInfo) -> Vec<String> {
             Key::IdleTimeout,
             secs(info.idle_timeout_secs.value),
             info.idle_timeout_secs.source,
-        ),
-        (
-            Key::Remember,
-            secs(info.remember_secs.value),
-            info.remember_secs.source,
         ),
         (
             Key::DialogTimeout,
@@ -3792,7 +3792,6 @@ mod tests {
             locked: true,
             idle_timeout_secs: 0,
             locks_in_secs: None,
-            remembered_approvals: 0,
             agent_executable: executable.into(),
             agent_executable_id: None,
             agent_executable_replaced: None,

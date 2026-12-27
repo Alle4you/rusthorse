@@ -77,8 +77,7 @@ extended-description = """\
 Rusthorse keeps secrets in a KeePass (KDBX4) file and runs an agent, a \
 systemd user service, through which programs — AI coding agents above all — \
 use a secret without seeing it: the agent asks you in a dialog before each \
-use (unless you turn on remembered approvals, which skip it for identical \
-requests), runs the approved command with the secret in its environment and \
+use, runs the approved command with the secret in its environment and \
 hides the value in its output. For a key that an HTTPS API takes in a \
 request header, the approved command can get a temporary token instead of \
 the key: the run names where the key may go, you approve that origin, and a \

@@ -238,10 +238,10 @@ requester is an AI.
 | `add NAME --generate` | New entry with a random value nobody sees | yes |
 | `edit NAME …` | Change fields, tags, name, group or value | yes |
 | `remove NAME` | Delete an entry | yes |
-| `run SECRET… -- CMD` | Run `CMD` with secrets in its environment | yes (remembering is opt-in) |
-| `run --broker VAR=NAME@URL… -- CMD` | Run `CMD` with a temporary token instead of an API key; Rusthorse puts the key in its place in requests to the URL's origin, which you approve | yes (never remembered) |
+| `run SECRET… -- CMD` | Run `CMD` with secrets in its environment | yes, each time |
+| `run --broker VAR=NAME@URL… -- CMD` | Run `CMD` with a temporary token instead of an API key; Rusthorse puts the key in its place in requests to the URL's origin, which you approve | yes, each time |
 | `grants`, `grants revoke ID` | List the broker's grants (never a token), end one or all | — |
-| `reveal NAME [--notes]` | Print a value or the notes (for humans; avoid in automation) | yes (never remembered) |
+| `reveal NAME [--notes]` | Print a value or the notes (for humans; avoid in automation) | yes, each time |
 | `backup DEST` | Copy the encrypted vault and verify the copy opens | — |
 | `open NAME` | Open the entry's URL (access link) in the browser | — |
 | `passwd` | Change the master password | the dialogs themselves |

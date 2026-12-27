@@ -538,7 +538,7 @@ fn ends_in(secs: u64) -> String {
 pub(crate) enum Tone {
     /// As any text.
     Plain,
-    /// Approved, once or remembered.
+    /// Approved.
     Allowed,
     /// Denied, cancelled or not answered.
     Refused,
@@ -657,7 +657,7 @@ impl HistoryRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryFilter {
     All,
-    /// Approved, once or remembered.
+    /// Approved.
     Allowed,
     /// Denied, cancelled or not answered.
     Refused,
@@ -767,7 +767,6 @@ pub(crate) fn setting_source(key: Key, source: Source) -> String {
 pub(crate) fn duration_choices(key: Key, current: u64) -> Vec<(u64, String)> {
     let usual: &[u64] = match key {
         Key::IdleTimeout => &[0, 60, 300, 900, 1800, 3600, 4 * 3600, 24 * 3600],
-        Key::Remember => &[0, 300, 900, 3600, 4 * 3600, 8 * 3600],
         Key::DialogTimeout => &[30, 60, 120, 300],
         Key::LockOnSuspend | Key::LockOnScreenLock => &[],
     };
@@ -785,7 +784,6 @@ pub(crate) fn duration_choices(key: Key, current: u64) -> Vec<(u64, String)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Chosen {
     pub idle_timeout_secs: u64,
-    pub remember_secs: u64,
     pub dialog_timeout_secs: u64,
     pub lock_on_suspend: bool,
     pub lock_on_screen_lock: bool,
@@ -797,7 +795,6 @@ impl Chosen {
     pub(crate) fn of(info: &SettingsInfo) -> Self {
         Chosen {
             idle_timeout_secs: info.idle_timeout_secs.value,
-            remember_secs: info.remember_secs.value,
             dialog_timeout_secs: info.dialog_timeout_secs.value,
             lock_on_suspend: info.lock_on_suspend.value,
             lock_on_screen_lock: info.lock_on_screen_lock.value,
@@ -816,7 +813,6 @@ impl Chosen {
         }
         let change = SettingsChange {
             idle_timeout_secs: differs(self.idle_timeout_secs, &info.idle_timeout_secs),
-            remember_secs: differs(self.remember_secs, &info.remember_secs),
             dialog_timeout_secs: differs(self.dialog_timeout_secs, &info.dialog_timeout_secs),
             lock_on_suspend: differs(self.lock_on_suspend, &info.lock_on_suspend),
             lock_on_screen_lock: differs(self.lock_on_screen_lock, &info.lock_on_screen_lock),
@@ -1889,17 +1885,13 @@ pub(crate) mod tests {
                 value: 900,
                 source: Source::Default,
             },
-            remember_secs: SettingInfo {
-                value: 0,
-                source: Source::Flag,
-            },
             dialog_timeout_secs: SettingInfo {
                 value: 90,
                 source: Source::File,
             },
             lock_on_suspend: SettingInfo {
-                value: true,
-                source: Source::Default,
+                value: false,
+                source: Source::Flag,
             },
             lock_on_screen_lock: SettingInfo {
                 value: true,
@@ -1920,10 +1912,6 @@ pub(crate) mod tests {
             shown(Key::IdleTimeout, 900),
             ["never", "1m", "5m", "15m", "30m", "1h", "4h", "24h"]
         );
-        assert_eq!(
-            shown(Key::Remember, 0),
-            ["off", "5m", "15m", "1h", "4h", "8h"]
-        );
         // A value set by hand is offered where it falls.
         assert_eq!(
             shown(Key::DialogTimeout, 90),
@@ -1932,10 +1920,12 @@ pub(crate) mod tests {
         assert_eq!(duration_choices(Key::DialogTimeout, 90)[2].0, 90);
         // Never rounded: an hour and 59 seconds is not shown as an hour.
         assert_eq!(
-            shown(Key::Remember, 3659),
-            ["off", "5m", "15m", "1h", "1h59s", "4h", "8h"]
+            shown(Key::IdleTimeout, 3659),
+            [
+                "never", "1m", "5m", "15m", "30m", "1h", "1h59s", "4h", "24h"
+            ]
         );
-        assert!(setting_source(Key::Remember, Source::Flag).contains("--remember"));
+        assert!(setting_source(Key::LockOnSuspend, Source::Flag).contains("--no-lock-on-suspend"));
         assert_eq!(
             setting_source(Key::IdleTimeout, Source::File),
             "From the settings file"
@@ -1949,8 +1939,8 @@ pub(crate) mod tests {
         assert_eq!(same.change(&info), None);
         let chosen = Chosen {
             idle_timeout_secs: 300,
-            // Fixed by --remember: never sent.
-            remember_secs: 3600,
+            // Fixed by --no-lock-on-suspend: never sent.
+            lock_on_suspend: true,
             lock_on_screen_lock: false,
             ..same
         };
@@ -1964,7 +1954,7 @@ pub(crate) mod tests {
         );
         // Only the flag's: nothing to send.
         let flag_only = Chosen {
-            remember_secs: 3600,
+            lock_on_suspend: true,
             ..same
         };
         assert_eq!(flag_only.change(&info), None);

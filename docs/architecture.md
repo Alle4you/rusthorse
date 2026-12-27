@@ -102,12 +102,9 @@ sequenceDiagram
         A->>A: decrypt vault.kdbx (Argon2id)
     end
     A->>A: check entries exist (UUIDs)
-    alt remembering enabled and an identical request was approved
-        A->>A: use remembered approval
-    else
-        A->>Z: approval dialog (command, program, directory, secrets, requester,<br/>where it connects, warnings)
-        Z-->>A: Allow once / Deny (/ Allow for N, if enabled) — via a socket pair
-    end
+    A->>Z: approval dialog (command, program, directory, secrets, requester,<br/>where it connects, warnings)
+    Z-->>A: Allow once — via a socket pair
+    Note over A,Z: Any other answer, or none in time, is recorded and ends<br/>the request here: the command does not run
     A->>A: audit record (fail closed)
     A->>A: re-check: same vault generation? same program and directory inodes? same entries?
     A->>X: spawn with env + secrets; stdout, stderr = agent-owned pipes;<br/>stdin = /dev/null (or a pipe with --stdin)
@@ -197,8 +194,7 @@ from it (marked "not a limit"), how and when it ends, and its request limit
 command, program, directory and requester. Its explanation says that the key
 goes in the token's place in requests to the approved origin, at any path
 there. It warns about spending credit (a request limit is not a spending
-limit), opaque request bodies and unredacted output when requested. Broker
-approvals are never remembered. All dialog parts pass `dialog_text` and the
+limit), opaque request bodies and unredacted output when requested. All dialog parts pass `dialog_text` and the
 size checks; no part is truncated. A single ordinary grant fits the tested
 zenity height estimate, but two or more may exceed it and be refused;
 `rusthorse-dialog` scrolls, subject to the text limits.
@@ -344,27 +340,27 @@ updates it without revoking unrelated grants.
 
 ## Policy
 
-| Request | Unlock needed | Human interaction | Remembered |
-|---|---|---|---|
-| `status`, `lock` | no | none | — |
-| `unlock` | — | master password dialog | — |
-| `create_vault` | — (there is no vault yet) | new master password dialogs | — |
-| `list`, `show` | yes | none — metadata only | — |
-| `add` (value typed by you) | yes | value dialog | — |
-| `add --stdin` | yes | approval | no |
-| `add --generate` | yes | approval (the agent generates the value) | no |
-| `change_password` | yes | current and new password dialogs | no |
-| `backup` | yes | none — the copy is as protected as the vault; audited | — |
-| `import` (values from the client) | yes | one approval for the batch | no |
-| `keyring_items`, `dotenv_names` | no | approval (the requester learns labels, attributes or names) | no |
-| `import_from` (values read by the agent) | yes | one approval for the batch, naming the source | no |
-| `edit` | yes | approval (+ value dialog with `--value`) | no |
-| `remove` | yes | approval | no |
-| `reveal` | yes | approval with a warning; the dialog names the client's stated purpose (print, show, copy) | no |
-| `run` | yes | approval | opt-in (the `remember` setting), exact match |
-| `broker_run_v2` | yes | approval of each grant's approved origin and the run's limits | no |
-| `grants`, `revoke_grant` | no | none | — |
-| `configure` | yes | approval showing each old and new value | no |
+| Request | Unlock needed | Human interaction |
+|---|---|---|
+| `status`, `lock` | no | none |
+| `unlock` | — | master password dialog |
+| `create_vault` | — (there is no vault yet) | new master password dialogs |
+| `list`, `show` | yes | none — metadata only |
+| `add` (value typed by you) | yes | value dialog |
+| `add --stdin` | yes | approval |
+| `add --generate` | yes | approval (the agent generates the value) |
+| `change_password` | yes | current and new password dialogs |
+| `backup` | yes | none — the copy is as protected as the vault; audited |
+| `import` (values from the client) | yes | one approval for the batch |
+| `keyring_items`, `dotenv_names` | no | approval (the requester learns labels, attributes or names) |
+| `import_from` (values read by the agent) | yes | one approval for the batch, naming the source |
+| `edit` | yes | approval (+ value dialog with `--value`) |
+| `remove` | yes | approval |
+| `reveal` | yes | approval with a warning; the dialog names the client's stated purpose (print, show, copy) |
+| `run` | yes | approval |
+| `broker_run_v2` | yes | approval of each grant's approved origin and the run's limits |
+| `grants`, `revoke_grant` | no | none |
+| `configure` | yes | approval showing each old and new value |
 
 "Metadata" is the entry name, group, kind, username, URL, host, port, tags,
 whether a value and notes exist, the *names* of other fields and the
@@ -385,17 +381,12 @@ removal that happens while a dialog is open cancels the request instead of
 acting on stale information. An unlock records the generation before showing
 the password dialog and is cancelled if a `lock` arrived meanwhile.
 
-### Remembered approvals
+### Every use is asked
 
-Off by default ([ADR 0005](adr/0005-remembered-approvals-opt-in.md)). With
-`--remember DURATION`, "Allow for DURATION" stores, in memory only, a key made
-of the vault generation, the bindings and entry UUIDs, the exact command line,
-canonical program path, working directory, redaction and stdin-forwarding
-flags and the complete effective environment (sorted by name, as the command
-receives it). A later request is approved without a
-dialog only if its key is identical and the time has not expired; any change
-to the vault therefore invalidates it. Requests whose details are too long to
-display in full are refused outright.
+An approval covers the one request it was given for: the same command run
+again is asked again. Earlier builds could remember an approval for a while
+("Allow for N"); that was removed
+([ADR 0014](adr/0014-no-remembered-approvals.md)).
 
 ### Locking
 
@@ -439,8 +430,7 @@ Those of suspend and those of the screen lock start and stop apart, so that
 
 ### Agent settings
 
-Five settings — the idle timeout, how long "Allow for…" lasts, the dialog
-timeout, and locking on suspend and on screen lock — come from their
+Four settings — the idle timeout, the dialog timeout, and locking on suspend and on screen lock — come from their
 defaults, the settings file `$XDG_CONFIG_HOME/rusthorse/agent.toml` and the
 flags of `rusthorse agent`, in that order (`settings`,
 [ADR 0007, section 3](adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)).
@@ -459,9 +449,8 @@ the generation did not change, the agent replaces the file (missing
 directories made, and the directory that holds each synced, as for a new
 vault; a private temporary file, synced, renamed, the directory synced, as
 a directory only),
-sets the settings in effect, forgets remembered approvals and bumps the
-generation. Then it tells
-the dialogs their new timeout and "Allow for…" duration (a dialog already open
+sets the settings in effect and bumps the generation. Then it tells
+the dialogs their new timeout (a dialog already open
 keeps its own), starts or stops the watchers of a lock trigger that changed,
 and checks the idle lock at once: the approval is not a use of the vault, so
 a shorter timeout counts from the last use. The idle timer runs every second
@@ -586,7 +575,7 @@ goes away while it waits gets no dialog when its turn comes (the agent
 checks right before each dialog), and is not carried out: the agent checks
 again under the state mutex, right before it saves, backs up, reads a
 value or puts an unlocked vault in use. Shared state (the vault,
-the generation, the last-use time and remembered approvals) sits behind one
+the generation and the last-use time) sits behind one
 mutex that is never held while a dialog is open or a command is running. A
 second mutex serializes dialogs, so you are asked one question at a time. A
 background thread checks the idle timeout every second.
@@ -668,8 +657,8 @@ warnings in bold — after `&`, `<`, `>`, quotes and the backslash become
 character references (the backslash as `&#92;`, which reads the same whether
 or not zenity processes escape sequences), so a value can neither add a tag
 nor be changed. It uses no colour or icon of its own, only options zenity 3
-and 4 share. Only an exit status of 0 with no output (Allow once), or 1 with
-the exact label of the extra button (Allow for N), counts as approval.
+and 4 share. Only an exit status of 0 with no output, line
+breaks aside, (Allow once) counts as approval.
 
 zenity's dialogs cannot scroll, and their buttons sit below the content, so
 with zenity a request whose dialog would be too tall to read at once is
@@ -686,7 +675,7 @@ real height stayed below the estimate, by 1 to 60 per cent. Larger fonts, a
 higher scale or a smaller screen make dialogs taller than estimated.
 
 With either program, a request whose dialog text would exceed 4000
-characters (counting the room reserved for the "Allow for" note) is refused,
+characters is refused,
 and imports — the CLI's and the manager's — are split into batches whose
 dialogs fit (`import::batch_sizes`): at most 100 entries, the text within
 those 4000 characters and, where the dialog cannot scroll (zenity), within the

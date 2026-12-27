@@ -15,8 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::protocol::SecretString;
 
-/// Version of this protocol. Both sides refuse any other.
-pub const VERSION: u32 = 1;
+/// Version of this protocol. Both sides refuse any other. 2: an approval no
+/// longer offers "Allow for N" (`remember`, and the reply `allow_for`).
+pub const VERSION: u32 = 2;
 /// Largest request frame, in bytes.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// Largest answer frame, in bytes: room for [`MAX_TYPED`] bytes of text even
@@ -64,8 +65,6 @@ pub enum Dialog {
         details: Vec<(String, String)>,
         /// Context, label/value pairs shown more quietly.
         facts: Vec<(String, String)>,
-        /// The "Allow for N" button, when it is offered.
-        remember: Option<Remember>,
     },
     /// Type a master password or a secret value.
     Entry {
@@ -82,16 +81,6 @@ pub enum Dialog {
         /// Label of the confirm button.
         confirm: String,
     },
-}
-
-/// The "Allow for N" button and the note that explains it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Remember {
-    /// Button label, such as "Allow for 15m".
-    pub label: String,
-    /// The note shown above the buttons.
-    pub note: String,
 }
 
 /// What the program answers.
@@ -114,8 +103,6 @@ pub struct Answer {
 pub enum Reply {
     /// Approval: allow this request once.
     AllowOnce,
-    /// Approval: allow it and identical ones for the offered duration.
-    AllowFor,
     /// Approval: deny (also Escape and closing the window).
     Deny,
     /// Entry: the text the human typed and confirmed.
@@ -145,7 +132,6 @@ impl TryFrom<WireReply> for Reply {
     fn try_from(wire: WireReply) -> Result<Self, String> {
         Ok(match (wire.kind.as_str(), wire.text) {
             ("allow_once", None) => Reply::AllowOnce,
-            ("allow_for", None) => Reply::AllowFor,
             ("deny", None) => Reply::Deny,
             ("typed", Some(text)) => Reply::Typed { text },
             ("cancel", None) => Reply::Cancel,
@@ -159,7 +145,6 @@ impl From<Reply> for WireReply {
     fn from(reply: Reply) -> Self {
         let (kind, text) = match reply {
             Reply::AllowOnce => ("allow_once", None),
-            Reply::AllowFor => ("allow_for", None),
             Reply::Deny => ("deny", None),
             Reply::Typed { text } => ("typed", Some(text)),
             Reply::Cancel => ("cancel", None),
@@ -176,7 +161,6 @@ impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Reply::AllowOnce => "AllowOnce",
-            Reply::AllowFor => "AllowFor",
             Reply::Deny => "Deny",
             Reply::Typed { .. } => "Typed(<hidden>)",
             Reply::Cancel => "Cancel",
@@ -211,16 +195,12 @@ impl Request {
                 command,
                 details,
                 facts,
-                remember,
             } => {
                 texts.extend([headline.as_str(), explanation.as_str()]);
                 texts.extend(warnings.iter().map(String::as_str));
                 texts.extend(command.as_deref());
                 texts.extend(pairs(details));
                 texts.extend(pairs(facts));
-                if let Some(r) = remember {
-                    texts.extend([r.label.as_str(), r.note.as_str()]);
-                }
             }
             Dialog::Entry {
                 headline,
@@ -300,10 +280,6 @@ mod tests {
                 command: Some("printf 'a\\nb'".into()),
                 details: vec![("Program".into(), "/usr/bin/printf".into())],
                 facts: vec![("Input".into(), "none".into())],
-                remember: Some(Remember {
-                    label: "Allow for 15m".into(),
-                    note: "“Allow for 15m” lets …".into(),
-                }),
             },
         }
     }
@@ -340,15 +316,16 @@ mod tests {
 
     #[test]
     fn unknown_fields_and_kinds_are_refused() {
-        let ok = br#"{"version":1,"id":"x","reply":{"kind":"allow_once"}}"#;
+        let ok = br#"{"version":2,"id":"x","reply":{"kind":"allow_once"}}"#;
         assert!(parse::<Answer>(ok).is_ok());
         for bad in [
-            &br#"{"version":1,"id":"x","reply":{"kind":"allow_always"}}"#[..],
-            br#"{"version":1,"id":"x","reply":{"kind":"allow_once"},"extra":1}"#,
-            br#"{"version":1,"id":"x","reply":{"kind":"allow_once","why":"x"}}"#,
-            br#"{"version":1,"reply":{"kind":"allow_once"}}"#,
-            br#"{"version":1,"id":"x","reply":{"kind":"deny","text":"x"}}"#,
-            br#"{"version":1,"id":"x","reply":{"kind":"typed"}}"#,
+            &br#"{"version":2,"id":"x","reply":{"kind":"allow_always"}}"#[..],
+            br#"{"version":2,"id":"x","reply":{"kind":"allow_once"},"extra":1}"#,
+            br#"{"version":2,"id":"x","reply":{"kind":"allow_once","why":"x"}}"#,
+            br#"{"version":2,"reply":{"kind":"allow_once"}}"#,
+            br#"{"version":2,"id":"x","reply":{"kind":"allow_for"}}"#,
+            br#"{"version":2,"id":"x","reply":{"kind":"deny","text":"x"}}"#,
+            br#"{"version":2,"id":"x","reply":{"kind":"typed"}}"#,
         ] {
             assert!(
                 parse::<Answer>(bad).is_err(),
@@ -356,14 +333,14 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
-        let typed = br#"{"version":1,"id":"x","reply":{"kind":"typed","text":"t"}}"#;
+        let typed = br#"{"version":2,"id":"x","reply":{"kind":"typed","text":"t"}}"#;
         assert!(parse::<Answer>(typed).is_ok());
         // The request side: an unknown field anywhere is refused.
         let mut wire = serde_json::to_value(approval()).expect("value");
         wire["dialog"]["surprise"] = serde_json::json!(true);
         assert!(serde_json::from_value::<Request>(wire).is_err());
         let mut wire = serde_json::to_value(approval()).expect("value");
-        wire["dialog"]["remember"]["extra"] = serde_json::json!(1);
+        wire["dialog"]["remember"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<Request>(wire).is_err());
     }
 

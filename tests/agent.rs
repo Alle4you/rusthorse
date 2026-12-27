@@ -50,9 +50,8 @@ struct ScriptedUi {
     /// Behave like a dialog whose content scrolls (rusthorse-dialog), so the
     /// agent applies no height limit.
     scrolls: std::sync::atomic::AtomicBool,
-    /// Every "Allow for …" duration and dialog timeout the agent set
-    /// (`set_timing`), in order.
-    timing: Mutex<Vec<(Duration, Duration)>>,
+    /// Every dialog timeout the agent set (`set_timeout`), in order.
+    timeouts: Mutex<Vec<Duration>>,
 }
 
 /// `Some(text)` is typed and confirmed; `None` cancels.
@@ -148,8 +147,8 @@ impl Ui for SharedUi {
     fn limits_height(&self) -> bool {
         !self.0.scrolls.load(Ordering::SeqCst)
     }
-    fn set_timing(&self, remember_for: Duration, timeout: Duration) {
-        self.0.timing.lock().unwrap().push((remember_for, timeout));
+    fn set_timeout(&self, timeout: Duration) {
+        self.0.timeouts.lock().unwrap().push(timeout);
     }
 }
 
@@ -692,28 +691,21 @@ fn loader_variables_are_stripped() {
     );
 }
 
+/// No approval covers a later run, not even an identical one.
 #[test]
-fn remembered_approval_skips_the_dialog_for_identical_requests_only() {
+fn every_run_is_asked_even_an_identical_one() {
     let h = Harness::new();
     h.add_secret("T", "abcdefgh", &[]);
-    h.decide(&[Decision::AllowFor(Duration::from_secs(60))]);
-    for _ in 0..2 {
+    h.decide(&[Decision::AllowOnce, Decision::AllowOnce, Decision::Deny]);
+    for expected in [0, 0, 125] {
         let out = h.run(&["run", "T", "--", "true"]);
-        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(expected), "{}", text(&out.stderr));
     }
-    assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 1);
-    assert!(h.audit_text().contains("allowed_remembered"));
-
-    // A different command line is a new question (denied by default here).
-    let out = h.run(&["run", "T", "--", "true", "x"]);
-    assert_eq!(out.status.code(), Some(125));
-    assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
-
-    // Locking forgets remembered approvals.
-    assert!(h.run(&["lock"]).status.success());
-    let out = h.run(&["run", "T", "--", "true"]);
-    assert_eq!(out.status.code(), Some(125));
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        audit_outcomes(&h, "run"),
+        ["allowed_once", "exited", "allowed_once", "exited", "denied"]
+    );
 }
 
 #[test]
@@ -1959,26 +1951,20 @@ fn a_failed_import_changes_nothing_in_memory_or_on_disk() {
     assert!(on_disk.find("LATER").is_ok());
 }
 
+/// Variables that shells set on their own reach the command too, as the
+/// requester had them (`cd -` uses `OLDPWD`).
 #[test]
-fn a_different_oldpwd_is_a_different_request() {
+fn oldpwd_and_underscore_reach_the_command() {
     let h = Harness::new();
     h.add_secret("T", "abcdefgh", &[]);
-    h.decide(&[Decision::AllowFor(Duration::from_secs(60)), Decision::Deny]);
-    let first = h
-        .cmd(&["run", "T", "--", "printenv", "OLDPWD"])
-        .env("OLDPWD", "/first")
-        .finish();
-    assert_eq!(text(&first.stdout).trim(), "/first");
-    let second = h
-        .cmd(&["run", "T", "--", "printenv", "OLDPWD"])
-        .env("OLDPWD", "/second")
-        .finish();
-    assert_eq!(
-        second.status.code(),
-        Some(125),
-        "a changed environment was not asked about"
-    );
-    assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
+    for var in ["OLDPWD", "_"] {
+        h.decide(&[Decision::AllowOnce]);
+        let out = h
+            .cmd(&["run", "T", "--", "printenv", var])
+            .env(var, "/first")
+            .finish();
+        assert_eq!(text(&out.stdout).trim(), "/first", "{var}");
+    }
 }
 
 #[test]
@@ -2095,24 +2081,6 @@ fn a_slow_client_is_disconnected_at_the_deadline() {
 }
 
 #[test]
-fn a_different_underscore_variable_is_a_different_request() {
-    let h = Harness::new();
-    h.add_secret("T", "abcdefgh", &[]);
-    h.decide(&[Decision::AllowFor(Duration::from_secs(60)), Decision::Deny]);
-    let first = h
-        .cmd(&["run", "T", "--", "printenv", "_"])
-        .env("_", "/first")
-        .finish();
-    assert!(first.status.success(), "{}", text(&first.stderr));
-    let second = h
-        .cmd(&["run", "T", "--", "printenv", "_"])
-        .env("_", "/second")
-        .finish();
-    assert_eq!(second.status.code(), Some(125));
-    assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
-}
-
-#[test]
 fn processes_with_non_utf8_names_are_terminated_too() {
     let h = Harness::new();
     // The scenario is real: a program run through a link named "\xff" gets
@@ -2187,33 +2155,48 @@ fn a_client_that_stops_reading_releases_the_request_when_it_leaves() {
     drop(reader);
 }
 
+/// Run `true` with the entry `T` and `GIT_SSH_COMMAND` set to `value`, which
+/// the dialog quotes in a warning; it is not approved: the error. Sent from
+/// this process: the dialog shows the requester's process chain, which is
+/// then the same in every request. A client started for each could have a
+/// process id one digit longer than the first one's, and its line in the
+/// dialog one line more.
+fn refused_with_warning(h: &Harness, value: &str) -> (rusthorse::protocol::ErrorCode, String) {
+    use rusthorse::client::{Client, RunIo};
+    let mut request = run_request(h, &["true"], false);
+    request.env.push(("GIT_SSH_COMMAND".into(), value.into()));
+    let io = RunIo {
+        input: None,
+        stdout: Box::new(std::io::sink()),
+        stderr: Box::new(std::io::sink()),
+    };
+    let response = Client::new(h.socket.clone())
+        .run_with(request, io)
+        .expect("run");
+    error_of(&response)
+}
+
 #[test]
-fn the_dialog_limit_counts_the_remember_note() {
+fn a_dialog_may_be_as_long_as_the_limit_and_no_longer() {
+    use rusthorse::protocol::ErrorCode;
+    use rusthorse::ui::{MAX_DIALOG_CHARS, approval_text};
     let h = Harness::new();
     h.add_secret("T", "abcdefgh", &[]);
-    // Measure the dialog for a request with one short risky variable.
+    // The limit on the text alone, not on the height.
+    h.ui.scrolls.store(true, Ordering::SeqCst);
     h.decide(&[Decision::Deny]);
-    let first = h
-        .cmd(&["run", "T", "--", "true"])
-        .env("GIT_SSH_COMMAND", "x")
-        .finish();
-    assert_eq!(first.status.code(), Some(125));
+    assert_eq!(refused_with_warning(&h, "x").0, ErrorCode::Denied);
     let request = h.ui.last_approval.lock().unwrap().clone().expect("asked");
-    let base = rusthorse::ui::approval_text(&request).chars().count();
-    // Grow it to 3900 characters: under the 4000 limit on its own, over it
-    // once the room for the "Allow for …" note is counted.
-    let value = "x".repeat(1 + 3900 - base);
-    let second = h
-        .cmd(&["run", "T", "--", "true"])
-        .env("GIT_SSH_COMMAND", &value)
-        .finish();
-    assert_eq!(second.status.code(), Some(125));
-    assert!(
-        text(&second.stderr).contains("too much detail"),
-        "{}",
-        text(&second.stderr)
-    );
+    let base = approval_text(&request).chars().count();
+    let longest = "x".repeat(1 + MAX_DIALOG_CHARS - base);
+    let (code, message) = refused_with_warning(&h, &format!("{longest}x"));
+    assert_eq!(code, ErrorCode::InvalidRequest, "{message}");
+    assert!(message.contains("too much detail"), "{message}");
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 1);
+    // One character less, and it is asked.
+    h.decide(&[Decision::Deny]);
+    assert_eq!(refused_with_warning(&h, &longest).0, ErrorCode::Denied);
+    assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -2819,32 +2802,16 @@ fn a_request_too_tall_to_read_at_once_is_refused() {
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 0);
 }
 
+/// The first height over the limit is refused, and a line less is asked. The
+/// limit itself, to the pixel: `ui::tests::a_dialog_as_tall_as_the_limit_fits`.
 #[test]
-fn the_allow_for_note_counts_toward_the_height_limit() {
-    use rusthorse::client::{Client, RunIo};
+fn a_dialog_over_the_height_limit_is_refused_and_a_line_less_is_asked() {
     use rusthorse::protocol::ErrorCode;
-    use rusthorse::ui::{REMEMBER_NOTE_HEIGHT, approval_height, metrics};
+    use rusthorse::ui::{approval_height, metrics};
     let h = Harness::new();
     h.add_secret("T", "abcdefgh", &[]);
-    // Sent from this process: the dialog shows the requester's process
-    // chain, which is then the same in every request. A client started for
-    // each could have a process id one digit longer than the first one's,
-    // and its line in the dialog one line more.
-    let run = |value: &str| {
-        let mut request = run_request(&h, &["true"], false);
-        request.env.push(("GIT_SSH_COMMAND".into(), value.into()));
-        let io = RunIo {
-            input: None,
-            stdout: Box::new(std::io::sink()),
-            stderr: Box::new(std::io::sink()),
-        };
-        let response = Client::new(h.socket.clone())
-            .run_with(request, io)
-            .expect("run");
-        error_of(&response)
-    };
     h.decide(&[Decision::Deny]);
-    assert_eq!(run("x").0, ErrorCode::Denied);
+    assert_eq!(refused_with_warning(&h, "x").0, ErrorCode::Denied);
     let request = h.ui.last_approval.lock().unwrap().clone().expect("asked");
     // The same request with a longer value, as the agent will build it.
     let with_value = |value: &str| {
@@ -2854,19 +2821,17 @@ fn the_allow_for_note_counts_toward_the_height_limit() {
         }
         grown
     };
-    // The shortest value whose dialog fits on its own but not with the note.
     let value = (1..4000)
         .map(|n| "x".repeat(n))
-        .find(|v| approval_height(&with_value(v)) + REMEMBER_NOTE_HEIGHT > metrics::MAX_HEIGHT)
+        .find(|v| approval_height(&with_value(v)) > metrics::MAX_HEIGHT)
         .expect("a value that is too tall");
-    assert!(approval_height(&with_value(&value)) <= metrics::MAX_HEIGHT);
-    let (code, message) = run(&value);
+    let (code, message) = refused_with_warning(&h, &value);
     assert_eq!(code, ErrorCode::InvalidRequest, "{message}");
     assert!(message.contains("too tall to read at once"), "{message}");
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 1);
     // One character less, and it is asked.
     h.decide(&[Decision::Deny]);
-    assert_eq!(run(&value[1..]).0, ErrorCode::Denied);
+    assert_eq!(refused_with_warning(&h, &value[1..]).0, ErrorCode::Denied);
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
 }
 
@@ -3105,7 +3070,6 @@ fn scripted_raw_agent(
                     locked: false,
                     idle_timeout_secs: 0,
                     locks_in_secs: None,
-                    remembered_approvals: 0,
                     agent_executable: String::new(),
                     agent_executable_id: None,
                     agent_executable_replaced: None,
@@ -3330,7 +3294,6 @@ fn a_stated_reveal_purpose_is_shown_and_audited() {
     assert!(request.warnings[0].contains(
         "until something else is copied, and a clipboard history may keep it even after that"
     ));
-    assert!(!request.can_remember);
 
     // Allowed: the value, and an audit record that names the purpose.
     h.decide(&[Decision::AllowOnce]);
@@ -3530,7 +3493,6 @@ fn a_lost_connection_after_the_request_is_reported_as_unknown() {
                     locked: false,
                     idle_timeout_secs: 0,
                     locks_in_secs: None,
-                    remembered_approvals: 0,
                     agent_executable: String::new(),
                     agent_executable_id: None,
                     agent_executable_replaced: None,
@@ -3586,7 +3548,6 @@ fn fake_agent(
                     locked: false,
                     idle_timeout_secs: 0,
                     locks_in_secs: None,
-                    remembered_approvals: 0,
                     agent_executable: String::new(),
                     agent_executable_id: None,
                     agent_executable_replaced: None,
@@ -3797,7 +3758,6 @@ fn fake_import_agent(
                         locked: false,
                         idle_timeout_secs: 0,
                         locks_in_secs: None,
-                        remembered_approvals: 0,
                         agent_executable: String::new(),
                         agent_executable_id: None,
                         agent_executable_replaced: None,
@@ -5167,7 +5127,6 @@ fn a_broker_run_gives_the_command_a_token_and_the_brokers_address_never_the_key(
     // The dialog said where the key goes and how the grant ends.
     let asked = h.ui.last_approval.lock().unwrap().clone().expect("asked");
     let detail = |label: &str| approval_detail(&h, label).unwrap_or_default();
-    assert!(!asked.can_remember);
     assert!(
         asked.explanation.contains("temporary token, not the key"),
         "{}",
@@ -5268,11 +5227,11 @@ fn a_broker_run_gives_the_command_a_token_and_the_brokers_address_never_the_key(
     );
 }
 
-/// A broker run's approval is never remembered — each creates its grants
-/// once (ADR 0013) — and without redaction its dialog says that the token
+/// Each approval of a broker run creates its grants once (ADR 0013), so an
+/// identical run is asked again; and without redaction its dialog says that the token
 /// can reach whoever reads the output.
 #[test]
-fn a_broker_run_is_never_remembered_and_warns_when_its_output_is_not_filtered() {
+fn an_identical_broker_run_is_asked_again_and_one_warns_when_its_output_is_not_filtered() {
     use rusthorse::protocol::{ErrorCode, Request, Response, read_message, send_frame};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
@@ -5282,11 +5241,7 @@ fn a_broker_run_is_never_remembered_and_warns_when_its_output_is_not_filtered() 
     let h = Harness::new();
     seed(&h, &[("KEY", FAKE_KEY)]);
     let _log = fake_broker(&h, "ready");
-    // An answer that allows for a while anyway allows once.
-    h.decide(&[
-        Decision::AllowFor(Duration::from_secs(600)),
-        Decision::AllowOnce,
-    ]);
+    h.decide(&[Decision::AllowOnce, Decision::AllowOnce]);
     for _ in 0..2 {
         let request = broker_run_request(
             &h,
@@ -5298,8 +5253,6 @@ fn a_broker_run_is_never_remembered_and_warns_when_its_output_is_not_filtered() 
             Response::Exited { code, .. } => assert_eq!(code, Some(0)),
             other => panic!("unexpected {}", other.kind()),
         }
-        let asked = h.ui.last_approval.lock().unwrap().clone().expect("asked");
-        assert!(!asked.can_remember);
     }
     assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 2);
     assert_eq!(
@@ -8592,16 +8545,13 @@ mod settings {
             Layer::default(),
         );
         let file = settings_file(h.dir.path());
+        // (`remember`, a setting of earlier versions, is ignored.)
         // In effect: the file's, else the defaults; the dialogs were told.
         let s = settings(&h);
         assert_eq!(s.file, file.display().to_string());
         assert_eq!(
             (s.idle_timeout_secs.value, s.idle_timeout_secs.source),
             (1800, Source::File)
-        );
-        assert_eq!(
-            (s.remember_secs.value, s.remember_secs.source),
-            (3600, Source::File)
         );
         assert_eq!(
             (s.dialog_timeout_secs.value, s.dialog_timeout_secs.source),
@@ -8613,8 +8563,8 @@ mod settings {
         );
         assert_eq!(status(&h).idle_timeout_secs, 1800);
         assert_eq!(
-            h.ui.timing.lock().unwrap().as_slice(),
-            [(Duration::from_secs(3600), Duration::from_secs(120))]
+            h.ui.timeouts.lock().unwrap().as_slice(),
+            [Duration::from_secs(120)]
         );
         let shown = text(&h.run(&["status"]).stdout);
         assert!(
@@ -8634,7 +8584,6 @@ mod settings {
             &h,
             SettingsChange {
                 idle_timeout_secs: Some(300),
-                remember_secs: Some(0),
                 dialog_timeout_secs: Some(60),
                 ..SettingsChange::default()
             },
@@ -8648,7 +8597,6 @@ mod settings {
         let asked = approval(&h);
         assert_eq!(asked.summary, "Change the agent's settings?");
         assert_eq!(detail(&asked, "Lock after inactivity"), Some("30m → 5m"));
-        assert_eq!(detail(&asked, "Remembered approvals"), Some("1h → off"));
         assert_eq!(detail(&asked, "Dialog timeout"), Some("2m → 1m"));
         assert_eq!(
             detail(&asked, "Settings file"),
@@ -8656,7 +8604,6 @@ mod settings {
         );
         assert!(detail(&asked, "Requested by (unverified)").is_some());
         assert!(asked.warnings.is_empty(), "{:?}", asked.warnings);
-        assert!(!asked.can_remember);
 
         // Saved, privately; in effect at once; the dialogs told.
         let saved = rusthorse::settings::load(&file).expect("load");
@@ -8664,10 +8611,7 @@ mod settings {
             saved.get(Key::IdleTimeout),
             Some(Value::Duration(Duration::from_secs(300)))
         );
-        assert_eq!(
-            saved.get(Key::Remember),
-            Some(Value::Duration(Duration::ZERO))
-        );
+        assert!(!file_text(&h).expect("file").contains("remember"));
         assert_eq!(
             saved.get(Key::DialogTimeout),
             Some(Value::Duration(Duration::from_secs(60)))
@@ -8688,8 +8632,8 @@ mod settings {
         );
         assert_eq!(status(&h).idle_timeout_secs, 300);
         assert_eq!(
-            h.ui.timing.lock().unwrap().last(),
-            Some(&(Duration::ZERO, Duration::from_secs(60)))
+            h.ui.timeouts.lock().unwrap().last(),
+            Some(&Duration::from_secs(60))
         );
         // Recorded as approved, after the unlock.
         let audit = h.audit_text();
@@ -8700,7 +8644,7 @@ mod settings {
         assert_eq!(record["outcome"], "allowed_once");
         assert_eq!(
             record["detail"],
-            "idle_timeout 30m -> 5m; remember 1h -> 0; dialog_timeout 2m -> 1m"
+            "idle_timeout 30m -> 5m; dialog_timeout 2m -> 1m"
         );
     }
 
@@ -8711,7 +8655,6 @@ mod settings {
         let before = settings(&h);
         let change = SettingsChange {
             idle_timeout_secs: Some(0),
-            remember_secs: Some(3600),
             lock_on_suspend: Some(false),
             lock_on_screen_lock: Some(false),
             dialog_timeout_secs: Some(300),
@@ -8723,7 +8666,6 @@ mod settings {
             let asked = approval(&h);
             for warning in [
                 "The vault will no longer lock by itself when it is not used.",
-                "Run dialogs will offer “Allow for …”",
                 "Dialogs will wait longer for an answer.",
                 "The vault will no longer lock when the computer suspends.",
                 "The vault will no longer lock when the screen locks.",
@@ -8740,7 +8682,7 @@ mod settings {
         // Nothing written, nothing changed; both answers recorded.
         assert_eq!(file_text(&h), None);
         assert_eq!(settings(&h), before);
-        assert_eq!(h.ui.timing.lock().unwrap().len(), 1);
+        assert_eq!(h.ui.timeouts.lock().unwrap().len(), 1);
         let outcomes: Vec<_> = records(&h, "configure")
             .iter()
             .map(|r| r["outcome"].as_str().unwrap().to_string())
@@ -8752,11 +8694,11 @@ mod settings {
     fn what_cannot_be_changed_is_refused_before_anyone_is_asked() {
         let mut flags = Layer::default();
         flags
-            .set(Key::Remember, Value::Duration(Duration::ZERO))
+            .set(Key::IdleTimeout, Value::Duration(Duration::ZERO))
             .unwrap();
         let h = Harness::with_settings(Some("dialog_timeout = \"1m\"\n"), flags);
         let original = file_text(&h);
-        assert_eq!(settings(&h).remember_secs.source, Source::Flag);
+        assert_eq!(settings(&h).idle_timeout_secs.source, Source::Flag);
         let refused = |change: SettingsChange, says: &str| {
             let (code, message) = error_of(&configure(&h, change));
             assert_eq!(code, ErrorCode::InvalidRequest, "{message}");
@@ -8764,11 +8706,11 @@ mod settings {
         };
         refused(
             SettingsChange {
-                remember_secs: Some(3600),
-                idle_timeout_secs: Some(60),
+                idle_timeout_secs: Some(3600),
+                lock_on_suspend: Some(false),
                 ..SettingsChange::default()
             },
-            "set by --remember on the agent's command line",
+            "set by --idle-timeout on the agent's command line",
         );
         refused(
             SettingsChange {
@@ -8792,15 +8734,23 @@ mod settings {
             "nothing to change: the settings already have these values",
         );
         refused(SettingsChange::default(), "nothing to change");
-        // A field this agent does not know: refused whole.
-        let answer = send_raw(
-            &h,
-            &serde_json::json!({
-                "type": "configure",
-                "settings": {"idle_timeout_secs": 60, "lock_forever": true}
-            }),
-        );
-        assert_eq!(error_of(&answer).0, ErrorCode::InvalidRequest);
+        // A field this agent does not know, or no longer knows: refused
+        // whole, for that field (the other one could be changed).
+        for (field, value) in [
+            ("lock_forever", serde_json::json!(true)),
+            ("remember_secs", serde_json::json!(0)),
+        ] {
+            let answer = send_raw(
+                &h,
+                &serde_json::json!({
+                    "type": "configure",
+                    "settings": {"dialog_timeout_secs": 30, field: value}
+                }),
+            );
+            let (code, message) = error_of(&answer);
+            assert_eq!(code, ErrorCode::InvalidRequest, "{message}");
+            assert!(message.contains(field), "{field}: {message}");
+        }
         // Nobody was asked anything; nothing changed or was recorded.
         assert_eq!(h.ui.password_prompts.lock().unwrap().len(), 0);
         assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), 0);
@@ -8844,28 +8794,6 @@ mod settings {
         let configured = audit.find(r#""action":"configure""#).expect("record");
         let locked = audit.find(r#""outcome":"idle_timeout""#).expect("lock");
         assert!(configured < locked);
-    }
-
-    #[test]
-    fn remembered_approvals_are_forgotten() {
-        let h = Harness::with_settings(Some("remember = \"1h\"\n"), Layer::default());
-        h.add_secret("T", "abcdefgh", &[]);
-        h.decide(&[Decision::AllowFor(Duration::from_secs(3600))]);
-        assert!(h.run(&["run", "T", "--", "true"]).status.success());
-        assert_eq!(status(&h).remembered_approvals, 1);
-        h.decide(&[Decision::AllowOnce]);
-        let answer = configure(
-            &h,
-            SettingsChange {
-                dialog_timeout_secs: Some(60),
-                ..SettingsChange::default()
-            },
-        );
-        assert!(matches!(answer, Response::Ok { .. }), "{answer:?}");
-        assert_eq!(status(&h).remembered_approvals, 0);
-        // The same run is asked again (and denied by default here).
-        let out = h.run(&["run", "T", "--", "true"]);
-        assert_eq!(out.status.code(), Some(125));
     }
 
     #[test]
@@ -8941,7 +8869,7 @@ mod settings {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = dir.path().join("agent.toml");
-        write_private(&file, "remember = \"9h\"\n");
+        write_private(&file, "idle_timeout = \"30h\"\n");
         let out = Command::new(env!("CARGO_BIN_EXE_rusthorse"))
             .args(["agent", "--config"])
             .arg(&file)
@@ -8954,7 +8882,7 @@ mod settings {
         let said = text(&out.stderr);
         assert!(
             said.contains(&file.display().to_string())
-                && said.contains("remember cannot be 9h (allowed: 0 (off), or 1s to 8h)"),
+                && said.contains("idle_timeout cannot be 30h (allowed: 0 (never), or 1s to 24h)"),
             "{said}"
         );
         // So does a flag out of bounds.
@@ -10902,7 +10830,6 @@ mod broker_cli {
             locked: false,
             idle_timeout_secs: 0,
             locks_in_secs: None,
-            remembered_approvals: 0,
             agent_executable: agent_executable.into(),
             agent_executable_id: None,
             agent_executable_replaced: None,
@@ -12231,6 +12158,31 @@ mod broker_cli {
         // Each asked for the version, and sent nothing else.
         assert_eq!(agent.requests().len(), commands.len());
         assert!(agent.sent().is_empty(), "{:?}", agent.sent());
+    }
+
+    #[test]
+    fn status_warns_when_the_agent_speaks_another_protocol() {
+        let run = |version: u32, args: &[&str]| {
+            let mut info = plain_status();
+            info.protocol_version = version;
+            FakeAgent::new(info, |_| ok("done")).run(args)
+        };
+        for args in [&["status"][..], &["status", "--json"]] {
+            let same = run(PROTOCOL_VERSION, args);
+            assert!(same.status.success());
+            assert_eq!(text(&same.stderr), "", "{args:?}");
+            // Shown all the same, to standard output, with the version.
+            let older = run(PROTOCOL_VERSION - 1, args);
+            assert!(older.status.success());
+            assert!(text(&older.stdout).contains(&(PROTOCOL_VERSION - 1).to_string()));
+            let said = text(&older.stderr);
+            assert!(
+                said.contains(&format!("speaks protocol {}", PROTOCOL_VERSION - 1))
+                    && said.contains("may leave out settings")
+                    && said.contains("restart the agent"),
+                "{args:?}: {said}"
+            );
+        }
     }
 
     #[test]

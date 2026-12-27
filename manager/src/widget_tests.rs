@@ -1805,7 +1805,6 @@ fn fake_answer(state: &Mutex<FakeState>, request: &serde_json::Value) -> (Respon
             locked: s.locked,
             idle_timeout_secs: 0,
             locks_in_secs: None,
-            remembered_approvals: 0,
             agent_executable: "/fake/rusthorse".into(),
             agent_executable_id: None,
             agent_executable_replaced: None,
@@ -2347,16 +2346,16 @@ fn settings_page() {
         rows.dialog.subtitle().as_deref(),
         Some("From the settings file")
     );
-    assert_eq!(combo_label(&rows.remember), "off");
+    assert!(!rows.suspend.is_active());
     assert!(
-        rows.remember
+        rows.suspend
             .subtitle()
             .unwrap()
-            .contains("Set by --remember")
+            .contains("Set by --no-lock-on-suspend")
     );
-    assert!(!rows.remember.is_sensitive());
+    assert!(!rows.suspend.is_sensitive());
     assert!(rows.idle.is_sensitive());
-    assert!(rows.suspend.is_active() && rows.screen.is_active());
+    assert!(rows.screen.is_active());
     assert_eq!(
         rows.file.text(),
         "Saved in /fake/config/rusthorse/agent.toml"
@@ -2412,6 +2411,30 @@ fn settings_page() {
     rows.revert.emit_clicked();
     assert_eq!(combo_label(&rows.dialog), "1m30s");
     assert!(!rows.revert.is_sensitive());
+
+    // A duration a flag fixes cannot be chosen; Apply sends the others.
+    let source = |source| {
+        let mut state = state.lock().unwrap();
+        state.settings.as_mut().unwrap().dialog_timeout_secs.source = source;
+    };
+    source(rusthorse::settings::Source::Flag);
+    s.refresh();
+    settle(&s);
+    spin_until(|| !rows.dialog.is_sensitive());
+    let said = rows.dialog.subtitle().unwrap();
+    assert!(said.contains("Set by --dialog-timeout"), "{said}");
+    assert!(rows.idle.is_sensitive());
+    choose(&rows.idle, "15m");
+    rows.apply.emit_clicked();
+    settle(&s);
+    assert_eq!(
+        configured().last().unwrap()["settings"],
+        serde_json::json!({"idle_timeout_secs": 900})
+    );
+    source(rusthorse::settings::Source::File);
+    s.refresh();
+    settle(&s);
+    spin_until(|| rows.dialog.is_sensitive());
 
     // Lock now: no Apply until a status says otherwise.
     choose(&rows.dialog, "5m");

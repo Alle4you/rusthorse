@@ -23,10 +23,8 @@ Status: **Done**, **In progress**, **Planned** (agreed direction), **Idea**
   audit log in pages while the vault is unlocked; locking on screen lock
   and suspend, in the agent
   ([ADR 0009](adr/0009-lock-on-screen-lock-and-suspend.md)). Not planned — a
-  page that lists and revokes remembered approvals one by one: the
-  maintainer decided on 2026-11-19 that the count on the Status page and a
-  lock, which forgets them all, are enough (the manager's page for them
-  says so).
+  page of remembered approvals: approvals are no longer remembered
+  ([ADR 0014](adr/0014-no-remembered-approvals.md)).
 - **M3:** done — import from GNOME Keyring and `.env` files, read by the
   agent ([ADR 0012](adr/0012-import-read-by-the-agent.md)). Not planned — the
   exclusive handoff to KeePassXC: the maintainer decided on 2026-11-19 that
@@ -208,7 +206,7 @@ Nothing else is planned for the broker.
 | **Move entries between groups** | Done (unreleased) | `edit --group` and the manager's Edit form; protocol 7. Groups (KeePass folders) keep related entries together — a device's API token and its web login, say — until one entry can hold several secrets. |
 | **Entries with several secrets** | Planned | Extra protected fields on one entry (a device's web password and API token); `run` names the field (`VAR=ENTRY:field`, syntax to be decided), and the dialog and the audit log say which. Needs an ADR. |
 | **Group related entries on import** | Idea | `DDNS_HOST`, `DDNS_USER`, `DDNS_KEY` become one entry with host, username and password; `run` gains access to an entry's username and host as variables, as `--url` does for the URL. |
-| **Visual manager** | Done (unreleased) | [ADR 0007](adr/0007-visual-manager.md) and the milestones above. Done: the broker's Grants page (ADR 0013), the History and Settings pages, import. Not planned: a page that lists and revokes remembered approvals, the KeePassXC handoff, editing notes, and restoring a backup through the agent (it is done by hand). The manager stays an agent client. |
+| **Visual manager** | Done (unreleased) | [ADR 0007](adr/0007-visual-manager.md) and the milestones above. Done: the broker's Grants page (ADR 0013), the History and Settings pages, import. Not planned: a page of remembered approvals (removed, [ADR 0014](adr/0014-no-remembered-approvals.md)), the KeePassXC handoff, editing notes, and restoring a backup through the agent (it is done by hand). The manager stays an agent client. |
 | **Browser integration** through native messaging | Idea | Needs its own threat analysis: the browser is a large, exposed client. |
 | **Copy a value** | Done (manager M1) | After its own approval, as plain text: it stays on the clipboard until something else is copied, and a clipboard history may keep it even after that. A single-paste design was dropped: the desktop keeps its own copy ([ADR 0007](adr/0007-visual-manager.md#copy)). |
 | **Drag a value onto a field** | Idea | Only the drop target receives it; no clipboard. Needs its own approval wording and a test on Xvfb. |
@@ -225,7 +223,7 @@ The same items as the threat model's
 | One cgroup per approved command, with resource limits | Planned | L17 |
 | Bounded KDF parameters checked before unlocking | Planned | L12 |
 | Per-entry policies: restrict an entry to listed programs or hosts | Not planned: outside the product's scope | L3 and L4 remain limits |
-| List the variables that redirect a program's requests (`*_BASE_URL`, `*_API_BASE`, `HTTPS_PROXY`, …) in the run dialog (a remembered approval already requires the same environment) | Done | L4 |
+| List the variables that redirect a program's requests (`*_BASE_URL`, `*_API_BASE`, `HTTPS_PROXY`, …) in the run dialog | Done | L4 |
 | Key files and hardware keys (YubiKey challenge-response) | Later | Compatibility with KeePassXC vaults |
 
 ## Packaging and project

@@ -58,7 +58,7 @@ this setup. It is outside what Rusthorse can enforce on its own.
 | Notes and other protected fields | Often contain recovery codes or secondary secrets. |
 | The master password | Unlocks everything, including copies of the vault elsewhere. |
 | Approval decisions | The human's control over *what* a secret is used for. |
-| The agent's settings (`agent.toml`) | They decide how long the vault stays unlocked without use, whether approvals can be remembered and for how long, how long a dialog waits, and whether the vault locks on suspend and on screen lock. |
+| The agent's settings (`agent.toml`) | They decide how long the vault stays unlocked without use, how long a dialog waits, and whether the vault locks on suspend and on screen lock. |
 | Metadata (names, usernames, URLs, hosts, ports, tags) | Reveals what you have access to; useful for targeting. Treated as low sensitivity unless the file marks a field protected. |
 | The vault file and its backups | Encrypted at rest; exposed to offline guessing if copied. |
 | Broker tokens | Bearer capabilities usable through the local listener until the grant ends, for any path at its approved origin, within its limits. |
@@ -153,7 +153,7 @@ still holds the grant, including after revocation.
 
 | # | Property | Mechanism | Holds against |
 |---|---|---|---|
-| P1 | A requester never receives a secret value, notes or a protected field without an approval for that specific request. | Only `reveal` returns a value, after a non-rememberable approval. `list`/`show` return metadata only, and withhold any field the KDBX file marks as protected — including a protected title, which is shown as `[protected title]` and matched only by UUID — reporting only the field's name. | A1, A2 |
+| P1 | A requester never receives a secret value, notes or a protected field without an approval for that specific request. | Only `reveal` returns a value, after an approval of its own. `list`/`show` return metadata only, and withhold any field the KDBX file marks as protected — including a protected title, which is shown as `[protected title]` and matched only by UUID — reporting only the field's name. | A1, A2 |
 | P2 | The approved command line, program, directory and environment are the ones used. | The agent resolves the program to a canonical path, fixes arguments, directory and environment, shows the command line, the program and the directory — and of the environment only the variables on its lists (L4) —, checks the program's and directory's identity (device and inode) again after you answer, and spawns the command itself ([ADR 0002](adr/0002-agent-mediated-execution.md)). A custom client cannot substitute another command. A swap between that check and the start of the program (an instant; for a run with `--broker`, the time its brokers take to start), and changes to file *contents*, are not prevented (L4). | A1, A2 |
 | P3 | An approval is acted on only if the vault did not change while you decided. | A vault *generation* counter is bumped on unlock, lock, every saved change and every approved change of the agent's settings (P15). The generation is checked under the same lock that reads the values, so an edit, lock or reload while the dialog was open cancels the request. For ordinary `run`, reading the values *consumes* the approval: a `lock` after that point does not stop the command. A `lock` while the master password is being typed cancels the unlock. For `broker_run_v2`, the same state lock also registers grants as `starting`; any lock ends starting grants, and all grants must still be starting before the command starts. Automatic locks can preserve already active grants when the run says so (L22). | A1, A2 |
 | P4 | Secrets used by `run` are not placed in a process the requester can inspect with a debugger. | The command is a child of the agent, not of the requester; Yama blocks `ptrace` from outside its ancestry. See L3 for `/proc/<pid>/environ`. | A1, A2 (partially) |
@@ -167,7 +167,7 @@ still holds the grant, including after revocation.
 | P12 | Every decision leaves a record. | JSON Lines audit log, each record synced to disk when it is written (the file's data, `fdatasync`), after the names that lead to it: at every record the agent opens the log file without waiting and writes to it only if it is a regular file, and opens the directory that holds it as a directory only (a FIFO or other file put in place of either fails the record at once, nothing written, instead of making the agent wait for a reader or a writer with the log held), checks through it that it holds the file the record goes into, by the name the log's path leads to, and only then syncs it; it also syncs the parent of each directory it makes for the log, at every record until that sync succeeds (an agent process started later does not know of a directory that an earlier one made and could not sync). If one of these syncs or the check fails, the record fails and is not written; if writing the record or `fdatasync` fails, the record fails too, but part or all of it may be in the file: the record of an action that was refused. A rename, replacement or removal by another program that still stands at the check fails the record; one undone before the check goes unnoticed, and the sync that follows covers the name put back. A program that renames, replaces or removes the log after that check takes the record with the file (out of the log, if it removes or replaces it), and the names it gives are its own to sync. The names of directories the agent did not make are taken as durable and as not changing, and so, for a log reached through a symbolic link (the directory synced is then that of the file the link leads to), are the link and the directories on the way to it. Unlocking and approval-gated actions fail closed: if the record cannot be written, the vault stays locked or the action does not happen. Broker admission also requires a durable record before forwarding, and grant creation before command start. Completion and grant-end records are best effort; a failed request-completion record revokes the grant. Revocation contains the broker before waiting for audit, and abrupt process death can leave missing end records (L23). | A1 (detection; L13) |
 | P13 | The agent stays available under request floods. | The whole request must arrive within 10 s of connecting (a deadline, not a per-read timeout); at most 64 connections and 8 requests waiting for a dialog at once; frames ≤ 4 MiB; imports ≤ 100 entries; vault files ≤ 128 MiB. | A1, A2 (availability) |
 | P14 | Approved changes are all-or-nothing and match the disk. | Every change runs as a transaction that is rolled back if any part fails (for example one invalid entry in an import); if saving fails, the vault is locked so memory never holds unsaved changes. A save that fails after the file was replaced (syncing the directory) is reported as an unknown outcome, never as "not saved". Creating a vault syncs, before writing it, the directory that holds each directory it makes for it, and fails, writing nothing, if a sync fails; a later attempt does not know of a directory an earlier one made and could not sync, and the names of directories it did not make are taken as durable. | Accidents |
-| P15 | The agent's settings change only as the human decided, short of an edit of their file. | Five settings — the idle lock, remembered approvals, the dialog timeout, locking on suspend and on screen lock — come from defaults, then the settings file (`agent.toml`), then the flags of `rusthorse agent`, within fixed bounds. While the agent runs only `configure` changes them, sent by the manager's Settings page: the vault must be unlocked (the master password is asked first when it is not); the agent's dialog shows each old and new value, warns of each change that protects less, and cannot be remembered; the approval is recorded before the file is written; one change at a time; a setting a flag fixes and a value out of bounds are refused; a lock or another change while the dialog was open cancels it; an approved change applies at once and forgets remembered approvals. The file is replaced whole (old settings or new, never part), and a failure after the replacement is reported as an unknown outcome; the directories made for it have their names synced first, as for a new vault (P14). The agent does not start with a settings file that is not a regular file of the user's, that its group or others can write, or that is reached through a directory or a link that would let someone other than the user and root remove or replace it (one of theirs, or one that its group or others can write to and that is not sticky), and it saves only where nobody else can remove or replace the file; a missing file means the defaults. None of this guards the file against a program running as the user, which can edit it and restart the agent (L1). | A1; A4 (the file); not A2 or A3 (L1, L2) |
+| P15 | The agent's settings change only as the human decided, short of an edit of their file. | Four settings — the idle lock, the dialog timeout, locking on suspend and on screen lock — come from defaults, then the settings file (`agent.toml`), then the flags of `rusthorse agent`, within fixed bounds. While the agent runs only `configure` changes them, sent by the manager's Settings page: the vault must be unlocked (the master password is asked first when it is not); the agent's dialog shows each old and new value, warns of each change that protects less; the approval is recorded before the file is written; one change at a time; a setting a flag fixes and a value out of bounds are refused; a lock or another change while the dialog was open cancels it; an approved change applies at once. The file is replaced whole (old settings or new, never part), and a failure after the replacement is reported as an unknown outcome; the directories made for it have their names synced first, as for a new vault (P14). The agent does not start with a settings file that is not a regular file of the user's, that its group or others can write, or that is reached through a directory or a link that would let someone other than the user and root remove or replace it (one of theirs, or one that its group or others can write to and that is not sticky), and it saves only where nobody else can remove or replace the file; a missing file means the defaults. None of this guards the file against a program running as the user, which can edit it and restart the agent (L1). | A1; A4 (the file); not A2 or A3 (L1, L2) |
 | P16 | A request is not carried out for a requester that has gone. | From the moment a request is read, the agent watches its connection for a close by the requester — also a shutdown both ways, as the manager cancels — and, for a `run` or `broker_run_v2`, a half-close, which cancels a run; it polls the connection, never reads it. A dialog open for the request is taken down, its program killed as at the dialog's deadline, and recorded as `requester_gone`; a dialog the request waits for, or a later one of the same request, is not shown. After the dialogs, the last check of the requester before an effect comes after every wait the agent makes on the way to it for a dialog's turn, for the lock of its state (which a save or a backup holds for a while), for an audit record, for brokers to end or to start, and for a read from outside (the keyring, a file). The registry of grants has a lock of its own, held only for short work in memory (on the grants and their counters, reading the clocks, writing a new broker's install without waiting); a wait for it is not followed by a check (L26). What remains unguarded is a departure during the effect (L26). The effects so checked: the vault file or the settings file written, a backup written, a value read for the answer, a run's values read, each grant's `created` record and then its brokers started, a command started (with grants, once they are ready, ending them first), the vault an unlock opened put in use (it stays locked), a vault created and then put in use, an import's values read, a `.env` file or the keyring read, a keyring listing kept for the program that asked. A `backup`, which has no dialog of its own, is checked the same way. It then records `aborted`, does nothing more, and sends no answer, even when it cannot record that. An unlock, a password change and the creation of a vault write their `unlocked`, `changed` or `created` record before they act, and are checked right before that record and again right before they act: only a requester that leaves between those two checks leaves that record, followed by `aborted` (the vault stays locked, the password unchanged, no vault created). Between them the record waits for the audit log and is written, and, for an unlock and a password change, the agent then waits for the lock of its state, under which the second check is made. So does a grant, followed by `ended`, whose requester leaves between the check before its `created` record and the next check: the record, then a wait for the registry's lock to note it, and, after the last grant's record, the tokens drawn and the installs prepared (the registry's lock again). Grants created for a run whose requester leaves while their brokers start are recorded `created`, then `ended`. A requester that leaves after the last check, or whose connection another process still holds, is served as before; what a wait for the registry's lock, the human's answer and a missing `aborted` leave behind is in L26. | Accidents (a requester interrupted, timed out or closed); not a control against A1 or A2, which can stay |
 
 Broker-specific bounds are in [ADR 0013](adr/0013-credential-broker.md): 16
@@ -210,15 +210,14 @@ on.
 
 | Answer | What it authorizes |
 |---|---|
-| **Allow once** | This one request, exactly as shown. |
-| **Allow for N** (opt-in: the `remember` setting, off by default, set by the `--remember` flag, in `agent.toml` or on the manager's Settings page) | A reusable capability: for N minutes, any request with the same variables and entries (by UUID), the same vault generation, command line, program, directory, redaction and `--stdin` settings and environment runs **without asking**. Program and directory are compared as paths, so it covers whatever file is at that path at each use; and it does not cover what the command reads — its standard input, files, network responses — which can differ on each run (L8). |
+| **Allow once** | This one request, exactly as shown. The same request made again is asked again. |
 | **Deny**, closing the dialog, timeout | Nothing. The command does not run. |
 
-Locking, unlocking, any saved change and an approved change of the agent's
-settings invalidate remembered approvals.
-A run with `--broker` (`broker_run_v2`) never uses them. Its approval
-creates a grant for the approved origin whose individual requests — to any
-path there — need admission and an audit record, but no new human dialog.
+No approval is remembered
+([ADR 0014](adr/0014-no-remembered-approvals.md)). The approval of a run with
+`--broker` (`broker_run_v2`) creates a grant for the approved origin whose
+individual requests — to any path there — need admission and an audit record,
+but no new human dialog.
 
 ## 7. Known limitations and residual risks
 
@@ -228,7 +227,7 @@ It can replace the `rusthorse` binary, the systemd unit or your shell startup
 files, wait for you to unlock, and capture the master password or the
 decrypted data. No program running with your privileges can prevent this.
 It can also edit the agent's settings file (`agent.toml`) — turning off the
-idle lock, turning on remembered approvals — and restart the agent: the
+idle lock, for example — and restart the agent: the
 agent's dialog guards a change made through it (`configure`), not the file.
 The Debian package's programs belong to root, but that does not change it: a
 service file of the user's in `~/.config/systemd/user/` takes precedence over
@@ -359,23 +358,15 @@ wiped, and immediate process exit does not run every destructor. Memory is not
 locked, so secrets can reach swap or a hibernation image. *Mitigation:*
 full-disk encryption (which covers swap).
 
-### L8 — Remembered approvals are a capability, not a decision per use
+### L8 — Removed: remembered approvals
 
-When enabled, "Allow for N" approves identical requests without asking, even
-when they read different input. For example, `curl --config -` with a
-remembered approval sends the token wherever the next request's standard input
-says. This is why remembering is **off by default** and should only be enabled
-for commands whose inputs you control. A remembered approval names the program
-and the directory by their paths, not by the files that were there: a program
-replaced at the same path between two uses runs without asking, as one whose
-contents changed does (L4). See
-[ADR 0005](adr/0005-remembered-approvals-opt-in.md). Remembered approvals
-are not listed, and one cannot be revoked alone: `status` counts them and
-`rusthorse lock` forgets them all. Broker grants are a
-separate capability: no `--remember`, but each grant permits multiple API
-calls, to any path at its approved origin, until its limit or end (L25). A
-request count is not a spending limit, and the broker does not inspect
-prompts or other bodies.
+Until 2026-12-26 an opt-in setting offered "Allow for N", which let identical
+requests run without asking, even when what they read differed. It was
+removed ([ADR 0014](adr/0014-no-remembered-approvals.md)); this number stays,
+because the review history cites it. A broker grant still permits many
+requests after one approval, to any path at its approved origin, until its
+limit or end (L25). A request count is not a spending limit, and the broker
+does not inspect prompts or other bodies.
 
 ### L9 — Dialog information can mislead
 
@@ -446,8 +437,7 @@ filter: no markup, and no line break or invisible character of its own.
 
 ### L14 — Some flows move values through the client
 
-`reveal` returns the value to the requesting process (its purpose; never
-remembered). A client may state what it will do with it — `purpose`: `show`
+`reveal` returns the value to the requesting process (its purpose). A client may state what it will do with it — `purpose`: `show`
 or `copy` ([protocol](protocol.md#reveal)) — and the dialog and the audit log
 say so, but the agent cannot enforce it: the requester has the value. The
 visual manager uses both:
@@ -710,11 +700,11 @@ ends because the vault's file changed stay ended (a protection, like `lock`
 and `revoke_grant`, carried out once decided; the vault stays locked), and a
 run's grants are entered in the registry, which the next check ends before
 any is recorded or started. Three more things stand for a requester that
-left. The human's answer: an "Allow for N" given as the requester left is
-remembered, and an approval postpones the idle lock (`allowed_for_…`, then
-`aborted`). The start of a run's brokers, which is one step: the credentials
-reach the agent's own brokers after the check before it, and the tokens leave
-only with the command, after the last check. And, when the `aborted` record
+left. The human's answer: an approval given as the requester left postpones
+the idle lock (`allowed_once`, then `aborted`), except that of `configure`,
+which is not a use of the vault. The start of a run's brokers, which is one
+step: the credentials reach the agent's own brokers after the check before
+it, and the tokens leave only with the command, after the last check. And, when the `aborted` record
 cannot be written — it is written best effort — the earlier record
 (`unlocked`, `changed`, `created`, a grant's `created`) alone. An import read
 by the agent is checked before its values are read and again before it is
@@ -757,8 +747,7 @@ a small extension (an allow-list of uids) that is on the roadmap.
 - Give AI agents narrowly scoped, revocable credentials (per-repository
   tokens, API keys with spending limits), stored as separate entries.
 - Keep the idle lock short (`idle_timeout`); lock the screen when you step
-  away (the agent locks with it, L20); leave remembered approvals (`remember`)
-  off unless you need them. Both are settings of the agent: a flag of
+  away (the agent locks with it, L20). Both are settings of the agent: a flag of
   `rusthorse agent`, `agent.toml` or the manager's Settings page (P15).
 - Read every dialog; be suspicious of `sh -c`, scripts the agent just edited,
   unexpected programs or directories, and risky-variable warnings.
@@ -790,11 +779,8 @@ and carries their status:
 Other planned work in the [roadmap](roadmap.md) touches this model without
 being hardening: a "waiting for your answer" hint in the terminal while
 a dialog is open, driven by an explicit event from the agent, and signed
-checksums for published releases. A manager page that lists and revokes
-remembered approvals one by one is no longer planned (2026-11-19; the
-manager already lists and revokes broker grants; remembered approvals
-remain separate, L8), nor is an exclusive hand-off of the vault to
-KeePassXC (L15).
+checksums for published releases. An exclusive hand-off of the vault to
+KeePassXC is no longer planned (2026-11-19, L15).
 
 Per-entry policies that restrict an entry to listed programs or hosts are
 outside the product's scope and not planned; L3 and L4 remain limits.
@@ -864,6 +850,7 @@ those uses, with L3–L5 ([ADR 0013](adr/0013-credential-broker.md#scope-amendme
 | 2026-11-20 | The fourth run of the CI (a record of its result; not a review). | All three jobs passed on `742a8ff`, the later steps of the test job for the first time on the runner. One passing run; see below for what it does not show. |
 | 2026-11-20 | The package installed again on the maintainer's machine (a record of a result; not a review). | `rusthorse doctor`, run by the maintainer: fifteen lines ok, one warning (the X11 session, L2). The installed programs are those of the package built from `36d6d15`. Not a first installation, and nothing was used; see below. |
 | 2026-11-20 | "Why Rusthorse, not just KeePassXC": the comparison and its links, reviewed by Gemini and Codex (AI-assisted). | Gemini checked 53 statements: 46 confirmed and seven corrected. Codex: not ready with WHY01–WHY17 (WHY04 and WHY12 medium, fifteen low); then not ready with WHY18–WHY19 low; all corrected, then ready. Documentation only; see the entry of this date below. |
+| 2026-12-26 | "Allow for N" and remembered approvals removed, by the maintainer's decision ([ADR 0014](adr/0014-no-remembered-approvals.md)); reviewed by Codex (AI-assisted). | Codex: not ready with REM01–REM15 (REM01–REM03 medium, twelve low), none in how a run is approved; all corrected. Its check of the corrections: not ready with REM03 still open and REM16–REM21 low; corrected, then ready, with REM22–REM23 low, also corrected; see the entry of this date below. |
 
 Findings of the 2026-10-31 review and what was done:
 
@@ -5959,3 +5946,52 @@ separate commit and not fixed here:
 The new comparison repeats none of those older issues. This confirmation
 adds only this entry and its table row to the review history, unstaged;
 it changes no earlier row or entry and does not change the index.
+
+Review of 2026-12-26: "Allow for N" and remembered approvals removed.
+
+The maintainer decided to remove the feature
+([ADR 0014](adr/0014-no-remembered-approvals.md)). Codex (AI-assisted)
+reviewed the uncommitted change against `91dd2cd`: not ready, with no high
+finding, three medium and twelve low. In the paths it
+reviewed it found none that skips the dialog or acts on another approval than
+the one given; it did not search for ways around the approval beyond them.
+
+| Finding | Severity | What was done |
+|---|---|---|
+| REM01: `rusthorse status` showed the status of a protocol 11 agent without the settings it does not know, and said nothing | Medium | It warns on standard error that it may leave settings out; it still answers, being a way to inspect an agent that other commands refuse. Test: `status_warns_when_the_agent_speaks_another_protocol`. |
+| REM02: a protocol 11 client cannot read a protocol 12 status, so the CLI reports a missing field, and the manager an answer it could not understand, instead of the version; the upgrade guide left out the manager | Medium | Both directions documented (protocol, changelog, installation guide), and the manager named in the upgrade. Clients already installed cannot be changed. |
+| REM03: the documented example of a status said protocol 11, and contradicted itself on the screen lock | Medium | Corrected (the first correction showed a value its flag cannot give); a test reads the example as a status of this version and checks that. |
+| REM04: the error for an unknown setting still offered `remember` | Low | The old key is left out of the error. |
+| REM05: the documents said "no output" for zenity's approval, the code allows line breaks | Low | Behaviour kept, as before this change; documents and test say it. |
+| REM06: the end-to-end test of an unknown field in `configure` could pass for either of two reasons | Low | It names a setting that can change, and checks the reason; also for `remember_secs`. |
+| REM07: no widget test of a duration that a flag fixes was left | Low | Added. |
+| REM08: the test of the height limit did not reach the limit | Low | A unit test at exactly the limit; the end-to-end test renamed for what it shows. |
+| REM09: an approval of `configure` does not postpone the idle lock, unlike two documents said | Low | Corrected. |
+| REM10: the diagram of a run went on after Deny | Low | Corrected. |
+| REM11, REM12: comments and ADR 0009 still spoke of remembered approvals | Low | Corrected; a dated amendment in the ADR. |
+| REM13, REM14: ADR 0014 left out the unlock dialog, and the duration behind its estimate | Low | Corrected. |
+| REM15: `cli.md` said that any older agent refuses a run with `--broker` | Low | It now names the protocols before 9. |
+
+Its check of the corrections: not ready, REM03 still open and six low
+findings in the corrections themselves, all corrected. REM16 and REM17: a
+first fix of REM04, which read the file in two steps, refused an integer too
+large under `remember` and gave misleading errors for dates; the file is read
+in one step again, with tests of both. REM18: the upgrade guide's `chmod`
+lacked the manager's path. REM19: ADR 0014 said that an invalid request is
+refused without asking, but some are refused only after the unlock. REM20 and
+REM21: this record described REM06, REM01 and REM02 inexactly.
+
+Its second check: ready, with two more low findings, in the last corrections:
+REM22, leaving `remember` out of the error could also change the name of the
+unknown key it reports; REM23, the test with dates would have accepted the
+misleading error. Both were corrected afterwards, as the reviewer proposed and
+had tried on a copy; it did not see the final text of these two.
+
+What was not covered. The real zenity was not run, and no dialog was looked
+at on a real screen. The manager's `desktop_flow` widget test fails on the
+machine used (GTK 4.22) with and without this change, at the same two steps:
+the file chooser of the backup form, and a key press on a row; what it checks
+after the second did not run. One broker test,
+`bodies_keep_their_room_until_the_destination_answers`, failed once under
+heavy load and passed in later runs; its code is not part of this
+change. Neither is fixed here.

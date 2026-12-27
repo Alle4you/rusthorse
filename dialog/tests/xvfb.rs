@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rusthorse::dialog_protocol::{self as wire, Answer, Dialog, Remember, Reply, Request};
+use rusthorse::dialog_protocol::{self as wire, Answer, Dialog, Reply, Request};
 
 /// One virtual display at a time: `xvfb-run -a` can race for a number.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -60,7 +60,7 @@ fn tools_present() -> bool {
     present
 }
 
-fn approval(rows: usize, remember: bool, timeout_secs: u64) -> Request {
+fn approval(rows: usize, timeout_secs: u64) -> Request {
     Request {
         version: wire::VERSION,
         id: "test-id".into(),
@@ -75,10 +75,6 @@ fn approval(rows: usize, remember: bool, timeout_secs: u64) -> Request {
                 .map(|i| (format!("Row {i}"), format!("value number {i}")))
                 .collect(),
             facts: vec![("Input".into(), "none".into())],
-            remember: remember.then(|| Remember {
-                label: "Allow for 15m".into(),
-                note: "A note about remembering.".into(),
-            }),
         },
     }
 }
@@ -198,14 +194,8 @@ fn enter_and_escape_deny() {
     if !tools_present() {
         return;
     }
-    assert_eq!(
-        drive(&approval(3, false, 30), "key Return"),
-        Some(Reply::Deny)
-    );
-    assert_eq!(
-        drive(&approval(3, true, 30), "key Escape"),
-        Some(Reply::Deny)
-    );
+    assert_eq!(drive(&approval(3, 30), "key Return"), Some(Reply::Deny));
+    assert_eq!(drive(&approval(3, 30), "key Escape"), Some(Reply::Deny));
 }
 
 #[test]
@@ -215,12 +205,8 @@ fn allow_can_be_chosen_with_the_keyboard_when_everything_fits() {
     }
     // From Deny, Tab reaches the next button: Allow once.
     assert_eq!(
-        drive(&approval(3, false, 30), "key Tab Return"),
+        drive(&approval(3, 30), "key Tab Return"),
         Some(Reply::AllowOnce)
-    );
-    assert_eq!(
-        drive(&approval(3, true, 30), "key Tab Return"),
-        Some(Reply::AllowFor)
     );
 }
 
@@ -232,13 +218,13 @@ fn allow_waits_until_the_end_of_a_long_request_has_been_reached() {
     // Too long to fit: Allow is disabled, so the same keys do not approve,
     // and the dialog still answers: Escape denies.
     assert_eq!(
-        drive(&approval(80, false, 30), "key Tab Return; key Escape"),
+        drive(&approval(80, 30), "key Tab Return; key Escape"),
         Some(Reply::Deny)
     );
     // Scrolled to the end with the mouse wheel, it can be approved.
     assert_eq!(
         drive(
-            &approval(80, false, 30),
+            &approval(80, 30),
             "mousemove --window %1 330 300 click --repeat 120 --delay 5 5 sleep 0.5 key Tab Return"
         ),
         Some(Reply::AllowOnce)
@@ -250,10 +236,7 @@ fn an_unanswered_dialog_times_out() {
     if !tools_present() {
         return;
     }
-    assert_eq!(
-        drive(&approval(3, false, 1), "sleep 3"),
-        Some(Reply::TimedOut)
-    );
+    assert_eq!(drive(&approval(3, 1), "sleep 3"), Some(Reply::TimedOut));
 }
 
 #[test]

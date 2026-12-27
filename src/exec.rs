@@ -9,7 +9,7 @@ pub const LOADER_PREFIX: &str = "LD_";
 
 /// Variables that can make a program execute code other than what the
 /// command line says. They are passed through, but shown as a warning in the
-/// approval dialog and included in the approval cache key.
+/// approval dialog.
 pub const RISKY_VARS: &[&str] = &[
     "BASH_ENV",
     "ENV",

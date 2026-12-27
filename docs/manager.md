@@ -10,8 +10,9 @@ approval dialog.
 The manager is designed in [ADR 0007](adr/0007-visual-manager.md), in three
 milestones. The first is done and reviewed, and so are the Settings and
 History pages of the second and the import windows of the third. The rest
-of that design will not be built: listing and revoking single remembered
-approvals, a hand-off to KeePassXC, and editing notes, which the Edit form
+of that design will not be built: a page of remembered approvals (approvals
+are no longer remembered,
+[ADR 0014](adr/0014-no-remembered-approvals.md)), a hand-off to KeePassXC, and editing notes, which the Edit form
 announced (ADR 0007, amended 2026-11-19). The table below says what serves
 instead. Restoring a backup is not planned in the manager or
 in the agent: it is done by hand, by putting the backup file in the vault's
@@ -26,17 +27,16 @@ Rusthorse has been released: try the manager with fake entries first.
 | Status of the agent, including what else locks it; unlock and lock | |
 | Browse, search and filter entries by group | Editing notes: `rusthorse edit NAME --notes TEXT` changes them (the text is on a command line, which other programs of yours can see), and so does KeePassXC |
 | Create, edit, rename, move and delete entries; generate a random value | |
-| Show a value or notes, after approval | Listing and revoking single remembered approvals: the Status page counts them, and **Lock now** forgets all of them |
+| Show a value or notes, after approval | |
 | Copy a value to the clipboard, after approval | |
 | Two commands to copy for an entry: one that gives its value to a program (`rusthorse run`), and a template that gives the program a temporary token through the credential broker instead (`rusthorse run --broker`) | A hand-off to KeePassXC: the vault is [edited there by hand](installation.md#editing-the-vault-in-keepassxc). Restoring a backup is not planned in the manager: it is done by hand ([installation](installation.md#backups-and-restore)) |
 | Import from GNOME Keyring or a `.env` file; the agent reads the values | |
 | Verified backup of the vault; change of the master password | |
 | The grants of the credential broker: list them, revoke one or all, also while the vault is locked | |
 | The history: what the agent recorded in its audit log, newest first, while the vault is unlocked | |
-| The agent's settings — auto-lock, remembered approvals, the dialog timeout, locking on suspend and on screen lock — changed with the agent's approval while the vault is unlocked | |
+| The agent's settings — auto-lock, the dialog timeout, locking on suspend and on screen lock — changed with the agent's approval while the vault is unlocked | |
 
-The window has a page for remembered approvals; it says that they are not
-listed one by one, and what serves instead. An entry has no broker profile:
+An entry has no broker profile:
 the run names where a key goes, and you approve it in the agent's dialog
 ([ADR 0013](adr/0013-credential-broker.md#scope-amendment-2026-11-04)).
 
@@ -96,11 +96,10 @@ The pages, in the sidebar's order:
 |---|---|
 | **Entries** | The list and the details, above. |
 | **Grants** | The credential broker's grants: [list and revoke](#grants-of-the-credential-broker). |
-| **Remembered approvals** | A note only: they are not listed or revoked one by one. The Status page counts them, and **Lock now** forgets all of them. |
 | **History** | The agent's [audit log](#history). |
 | **Import & backup** | [Import](#import-from-gnome-keyring-or-a-env-file) and [back up](#back-up-the-vault). |
 | **Settings** | The [agent's settings](#agent-settings) and the [master password](#change-the-master-password). |
-| **Status** | What the agent reports, read every five seconds: its state, version and protocol, the vault file, the number of remembered approvals, the program that shows its dialogs, the credential broker and its active grants, the agent's program, what else locks the vault ("Also locks on"), and "Restart needed" after an upgrade. It is not `rusthorse doctor`: file permissions, the service and desktop isolation are not checked there. |
+| **Status** | What the agent reports, read every five seconds: its state, version and protocol, the vault file, the program that shows its dialogs, the credential broker and its active grants, the agent's program, what else locks the vault ("Also locks on"), and "Restart needed" after an upgrade. It is not `rusthorse doctor`: file permissions, the service and desktop isolation are not checked there. |
 | **Help** | A short version of this guide. |
 | **About** | The version and the license. |
 
@@ -134,8 +133,7 @@ it before the first start ([installation guide](installation.md#using-an-existin
 ### Unlock and lock
 
 **Unlock** makes the agent ask for the master password in its own dialog.
-**Lock now** makes the agent forget the decrypted vault and every remembered
-approval, and ends every grant of the credential broker (see
+**Lock now** makes the agent forget the decrypted vault, and ends every grant of the credential broker (see
 [Grants](#grants-of-the-credential-broker)); commands already running keep
 the values they were given, but a token stops working. Closing
 the manager does **not** lock the vault. The agent itself also locks it when
@@ -554,15 +552,12 @@ KeePassXC writes it ([threat model L15](threat-model.md)).
 
 ### Agent settings
 
-**Settings → Agent settings** shows the agent's five settings, each with
+**Settings → Agent settings** shows the agent's four settings, each with
 where it comes from (its default, the settings file, or an option on the
 agent's command line), and the settings file's path:
 
 - **Lock after inactivity**: never, or from a minute to 24 hours (default 15
   minutes);
-- **Remembered approvals**: how long "Allow for …" lasts in the dialogs of
-  `rusthorse run`, off by default — read
-  [ADR 0005](adr/0005-remembered-approvals-opt-in.md) before turning it on;
 - **Dialog timeout**: how long the agent's dialogs wait for an answer (default
   2 minutes);
 - **Lock on suspend** and **Lock on screen lock** (both on by default).
@@ -570,10 +565,10 @@ agent's command line), and the settings file's path:
 Choose new values, then **Apply…**; **Revert** puts back what is in effect.
 Apply works only while the vault is unlocked. The agent shows each old and
 new value in its own dialog, with a warning for each change that protects
-less; if you approve, it saves the settings file, applies the change at once
-and forgets remembered approvals. A shorter auto-lock counts from the last
+less; if you approve, it saves the settings file and applies the change at once.
+A shorter auto-lock counts from the last
 time a secret was used, so it may lock the vault right away. A setting set by
-an option on the agent's command line (`--remember`, say) cannot be changed
+an option on the agent's command line (`--dialog-timeout`, say) cannot be changed
 here: remove the option from the service (`systemctl --user edit
 rusthorse-agent`) and restart the agent. The page keeps your choice while
 you make it, until the agent reports other settings.

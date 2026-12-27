@@ -13,9 +13,9 @@
 //! | import   | yes          | approval for the whole batch                   |
 //! | edit     | yes          | approval (+ value dialog when asked)           |
 //! | remove   | yes          | approval                                       |
-//! | reveal   | yes          | approval, never remembered                     |
-//! | run      | yes          | approval, may be remembered for a while        |
-//! | broker_run_v2 | yes     | approval, never remembered                     |
+//! | reveal   | yes          | approval                                       |
+//! | run      | yes          | approval                                       |
+//! | broker_run_v2 | yes     | approval                                       |
 //! | grants, revoke_grant | no | none                                         |
 //!
 //! Only one dialog is shown at a time. For `run`, the agent itself resolves
@@ -205,20 +205,14 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
-struct Remembered {
-    key: String,
-    until: Instant,
-}
-
 struct State {
     vault: Option<Vault>,
     /// Last approved use; read-only requests (`list`, `show`, `status`) and
     /// denied requests do not count, so they cannot keep the vault unlocked.
     last_used: Instant,
-    remembered: Vec<Remembered>,
     /// Incremented on every unlock, lock and saved change. An approval is
     /// only acted on if the generation did not change while the human was
-    /// deciding, and remembered approvals are tied to one generation.
+    /// deciding.
     generation: u64,
     /// The last keyring listing the human allowed, and to whom: keyring
     /// imports may only use items of it (ADR 0012). A lock forgets it.
@@ -242,7 +236,6 @@ impl State {
     /// end ([`Registry::decide`], under this lock).
     fn lock(&mut self) {
         self.vault = None;
-        self.remembered.clear();
         self.keyring_listing = None;
         self.locks += 1;
         self.generation += 1;
@@ -323,7 +316,7 @@ impl session_lock::Locker for Agent {
             (EndReason::ScreenLocked, "screen_locked")
         };
         let mut state = self.state();
-        let was_open = state.vault.is_some() || !state.remembered.is_empty();
+        let was_open = state.vault.is_some();
         state.lock();
         let ending = self.registry.decide(Which::AutomaticLock, reason);
         drop(state);
@@ -355,7 +348,7 @@ impl Agent {
                 // and `status` read the settings in the state.
                 config.session_lock.on_suspend = settings.lock_on_suspend;
                 config.session_lock.on_screen_lock = settings.lock_on_screen_lock;
-                ui.set_timing(settings.remember, settings.dialog_timeout);
+                ui.set_timeout(settings.dialog_timeout);
                 settings
             }
             None => crate::settings::Settings {
@@ -372,7 +365,6 @@ impl Agent {
             state: Mutex::new(State {
                 vault: None,
                 last_used: Instant::now(),
-                remembered: Vec::new(),
                 generation: 0,
                 keyring_listing: None,
                 locks: 0,
@@ -810,9 +802,9 @@ impl Agent {
     /// One at a time. A setting a flag fixes is refused, as is a value out
     /// of bounds. The approval is recorded before the file is written (fail
     /// closed); the file then holds the old settings or the new ones, never
-    /// the flags' values; the change applies at once and remembered
-    /// approvals are forgotten. A failure once the file was replaced is
-    /// `outcome_unknown`; any other error changed nothing.
+    /// the flags' values; the change applies at once. A failure
+    /// once the file was replaced is `outcome_unknown`; any other error
+    /// changed nothing.
     fn configure(&self, peer: &Peer, change: SettingsChange) -> Result<Response, Failure> {
         use crate::settings::{self, Key};
         let wanted = change.layer().map_err(Failure::invalid)?;
@@ -870,8 +862,7 @@ impl Agent {
         let request = ApprovalRequest {
             title: "Rusthorse — change settings".into(),
             summary: "Change the agent's settings?".into(),
-            explanation: "The change applies at once and is saved in the agent's settings file. \
-                          Remembered approvals are forgotten."
+            explanation: "The change applies at once and is saved in the agent's settings file."
                 .into(),
             command: None,
             details,
@@ -881,7 +872,6 @@ impl Agent {
                 .filter_map(|(key, old, new)| settings::weakens(*key, *old, *new))
                 .map(String::from)
                 .collect(),
-            can_remember: false,
         };
         let event = AuditEvent::new("configure", peer).detail(
             changes
@@ -891,7 +881,7 @@ impl Agent {
                 .join("; "),
         );
         // Not a use of a secret: the idle lock is not postponed.
-        self.ask_approval(request, None, event, peer)?;
+        self.ask_approval(request, event, peer)?;
 
         let mut changed = settings::Layer::default();
         for (key, _, new) in &changes {
@@ -927,9 +917,8 @@ impl Agent {
         let file = updated.path.display().to_string();
         state.settings = after;
         state.sources = Some(updated);
-        state.remembered.clear();
         state.generation += 1;
-        self.ui.set_timing(after.remember, after.dialog_timeout);
+        self.ui.set_timeout(after.dialog_timeout);
         drop(state);
         if (before.lock_on_suspend, before.lock_on_screen_lock)
             != (after.lock_on_suspend, after.lock_on_screen_lock)
@@ -981,9 +970,7 @@ impl Agent {
             Located::Absent(path) => format!("none: {} does not exist", path.display()),
             Located::Unusable(why) => format!("none: {why}"),
         };
-        let mut state = self.state();
-        let now = Instant::now();
-        state.remembered.retain(|r| r.until > now);
+        let state = self.state();
         let locked = state.vault.is_none();
         let idle = state.settings.idle_timeout;
         let executable = std::fs::read_link("/proc/self/exe").ok();
@@ -1000,7 +987,6 @@ impl Agent {
             idle_timeout_secs: idle.as_secs(),
             locks_in_secs: (!locked && !idle.is_zero())
                 .then(|| idle.saturating_sub(state.last_used.elapsed()).as_secs()),
-            remembered_approvals: state.remembered.len(),
             agent_executable: executable
                 .as_ref()
                 .map(|p| p.display().to_string())
@@ -1340,17 +1326,15 @@ impl Agent {
         ))
     }
 
-    /// Ask for approval (or use a remembered one). `event` is the audit
-    /// record to write with the outcome. An approval is a use of the vault:
+    /// Ask for approval. `event` is the audit record to write with the outcome. An approval is a use of the vault:
     /// it postpones the idle lock.
     fn approve(
         &self,
         request: ApprovalRequest,
-        remember_key: Option<String>,
         event: AuditEvent,
         peer: &Peer,
     ) -> Result<(), Failure> {
-        self.ask_approval(request, remember_key, event, peer)?;
+        self.ask_approval(request, event, peer)?;
         self.touch();
         Ok(())
     }
@@ -1360,26 +1344,10 @@ impl Agent {
     fn ask_approval(
         &self,
         request: ApprovalRequest,
-        remember_key: Option<String>,
         event: AuditEvent,
         peer: &Peer,
     ) -> Result<(), Failure> {
-        if let Some(key) = &remember_key {
-            let mut state = self.state();
-            let now = Instant::now();
-            state.remembered.retain(|r| r.until > now);
-            if state.remembered.iter().any(|r| &r.key == key) {
-                drop(state);
-                self.record(event.outcome("allowed_remembered"))?;
-                return Ok(());
-            }
-        }
-        let length = crate::ui::approval_text(&request).chars().count()
-            + if request.can_remember {
-                crate::ui::REMEMBER_NOTE_MAX
-            } else {
-                0
-            };
+        let length = crate::ui::approval_text(&request).chars().count();
         if length > MAX_DIALOG_CHARS {
             return Err(Failure::invalid(format!(
                 "this request has too much detail to show in one dialog ({length} characters, \
@@ -1420,22 +1388,6 @@ impl Agent {
                 self.record(event.outcome("allowed_once"))?;
                 Ok(())
             }
-            Decision::AllowFor(duration) => match remember_key {
-                Some(key) if request.can_remember => {
-                    self.record(
-                        event.outcome(&format!("allowed_for_{}", util::format_duration(duration))),
-                    )?;
-                    self.state().remembered.push(Remembered {
-                        key,
-                        until: Instant::now() + duration,
-                    });
-                    Ok(())
-                }
-                _ => {
-                    self.record(event.outcome("allowed_once"))?;
-                    Ok(())
-                }
-            },
         }
     }
 
@@ -1547,9 +1499,8 @@ impl Agent {
                     ],
                     facts: Vec::new(),
                     warnings: overwritten(),
-                    can_remember: false,
                 };
-                self.approve(request, None, event.clone(), peer)?;
+                self.approve(request, event.clone(), peer)?;
                 crate::generate::generate(spec).map_err(|e| Failure::invalid(e.to_string()))?
             }
             (None, None) => {
@@ -1594,9 +1545,8 @@ impl Agent {
                     ],
                     facts: Vec::new(),
                     warnings: overwritten(),
-                    can_remember: false,
                 };
-                self.approve(request, None, event.clone(), peer)?;
+                self.approve(request, event.clone(), peer)?;
                 value
             }
         };
@@ -1640,9 +1590,8 @@ impl Agent {
             details: vec![("Requested by (unverified)".into(), peer.describe())],
             facts: Vec::new(),
             warnings: Vec::new(),
-            can_remember: false,
         };
-        self.approve(request, None, AuditEvent::new("keyring_items", peer), peer)?;
+        self.approve(request, AuditEvent::new("keyring_items", peer), peer)?;
         // Checked under the lock that reads the count of locks (another
         // request may hold it through a save), which is let go before the
         // keyring is asked.
@@ -1654,7 +1603,7 @@ impl Agent {
         let items = crate::keyring::items(&self.config.keyring)
             .map_err(|e| Failure::new(ErrorCode::Internal, format!("{e:#}")))?;
         // What this program may now import from, and what its dialogs show —
-        // unless the vault was locked meanwhile, which forgets approvals, or
+        // unless the vault was locked meanwhile, which forgets listings, or
         // the requester went away while the keyring answered. (Its start
         // time is read first: nothing but the listing comes after the check.)
         let requester = (peer.pid, crate::peer::start_time(peer.pid));
@@ -1705,11 +1654,9 @@ impl Agent {
             ],
             facts: Vec::new(),
             warnings: Vec::new(),
-            can_remember: false,
         };
         self.approve(
             request,
-            None,
             AuditEvent::new("dotenv_names", peer).detail(path),
             peer,
         )?;
@@ -1886,7 +1833,7 @@ impl Agent {
         };
         let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
         let event = event.entries(names);
-        self.approve(request, None, event.clone(), peer)?;
+        self.approve(request, event.clone(), peer)?;
         // Before the values are read (the agent reads some itself), and again
         // before they are saved.
         self.stop_if_gone(
@@ -1986,9 +1933,8 @@ impl Agent {
                 details,
                 facts: Vec::new(),
                 warnings: ends_grants(ends).into_iter().collect(),
-                can_remember: false,
             };
-            self.approve(request, None, event.clone(), peer)?;
+            self.approve(request, event.clone(), peer)?;
         }
         let new_value = match changes.value.take() {
             Some(ValueChange::Provided(v)) => Some(v),
@@ -2044,10 +1990,9 @@ impl Agent {
             warnings: std::iter::once("This cannot be undone (the previous file is kept as vault.kdbx.bak until the next save).".to_string())
                 .chain(ends_grants(self.registry.count_for_entry(&info.id)))
                 .collect(),
-            can_remember: false,
         };
         let event = AuditEvent::new("remove", peer).entries(vec![info.identity()]);
-        self.approve(request, None, event.clone(), peer)?;
+        self.approve(request, event.clone(), peer)?;
         let stop = ("before the entry was deleted; nothing changed", || event);
         self.commit_changing(generation, peer, stop, |v, changed| {
             let id = v.find(&info.id)?;
@@ -2413,12 +2358,11 @@ impl Agent {
             details,
             facts: Vec::new(),
             warnings: vec![warning],
-            can_remember: false,
         };
         let event = AuditEvent::new("reveal", peer)
             .entries(vec![info.identity()])
             .detail(audited);
-        self.approve(request, None, event.clone(), peer)?;
+        self.approve(request, event.clone(), peer)?;
         let before = format!("before the {what} was read; nothing was revealed");
         self.with_vault_unless_gone(generation, peer, (&before, || event), |v| {
             let id = v.find(&info.id)?;
@@ -2790,7 +2734,7 @@ impl Agent {
             endpoints: endpoints.clone(),
             input,
         };
-        let (request, key) = if is_broker {
+        let request = if is_broker {
             let request = broker_approval(
                 &shown,
                 &secrets_shown,
@@ -2814,8 +2758,7 @@ impl Agent {
                     value.chars().count()
                 )));
             }
-            // Never remembered: each approval creates its grants once.
-            (request, None)
+            request
         } else {
             if !run.redact {
                 warnings.push(
@@ -2824,7 +2767,7 @@ impl Agent {
                         .into(),
                 );
             }
-            let request = ApprovalRequest {
+            ApprovalRequest {
                 title: "Rusthorse — use a secret".into(),
                 summary: "Run a command with your secrets?".into(),
                 explanation: "Rusthorse runs it as you, outside any sandbox, with the secrets in \
@@ -2857,26 +2800,7 @@ impl Agent {
                     ),
                 ],
                 warnings,
-                can_remember: true,
-            };
-            // A remembered approval covers exactly this: the same entries (by
-            // UUID) in the same vault generation, command line, program,
-            // working directory, input and output handling, and effective
-            // environment.
-            let entry_ids: Vec<&str> = entries.iter().map(|(id, _, _)| id.as_str()).collect();
-            let key = serde_json::to_string(&(
-                generation,
-                &run.bindings,
-                &entry_ids,
-                &run.argv,
-                program.canonical.display().to_string(),
-                &run.cwd,
-                run.redact,
-                run.forward_stdin,
-                &effective_env,
-            ))
-            .map_err(|e| Failure::new(ErrorCode::Internal, e.to_string()))?;
-            (request, Some(key))
+            }
         };
         let mut event = run_record();
         let audited_env: Vec<String> = [("destinations", &endpoints), ("routes", &routes)]
@@ -2887,7 +2811,7 @@ impl Agent {
         if !audited_env.is_empty() {
             event = event.detail(audited_env.join("; "));
         }
-        self.approve(request, key, event, peer)?;
+        self.approve(request, event, peer)?;
         let not_run = "before the command started; nothing was run";
         // Every failure from here on, before the command starts, follows the
         // approval's record with one that says why nothing ran (best effort).
@@ -3596,8 +3520,6 @@ fn broker_approval(
             ),
         ],
         warnings,
-        // Never "Allow for…": each approval creates its grants once.
-        can_remember: false,
     }
 }
 
@@ -4881,7 +4803,6 @@ mod tests {
                     "{mixed:?} {redact}: {} pixels",
                     crate::ui::approval_height(&request)
                 );
-                assert!(!request.can_remember);
             }
         }
     }

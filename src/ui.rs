@@ -17,7 +17,6 @@ use anyhow::{Context, bail};
 use zeroize::Zeroizing;
 
 use crate::protocol::SecretString;
-use crate::util::format_duration;
 
 /// A password-style prompt (master password or a new secret value).
 #[derive(Debug, Clone)]
@@ -81,8 +80,6 @@ pub struct ApprovalRequest {
     pub facts: Vec<(String, String)>,
     /// Warnings shown below the details.
     pub warnings: Vec<String>,
-    /// Whether "allow for a while" may be offered.
-    pub can_remember: bool,
 }
 
 /// The human's answer to an [`ApprovalRequest`].
@@ -98,8 +95,6 @@ pub enum Decision {
     RequesterGone,
     /// Allow this one request.
     AllowOnce,
-    /// Allow this request and identical ones for the given duration.
-    AllowFor(Duration),
 }
 
 /// The human's answer to a dialog that asks them to type something.
@@ -204,18 +199,15 @@ pub trait Ui: Send + Sync {
     fn limits_height(&self) -> bool {
         true
     }
-    /// The agent's settings changed (`configure`): from now on "Allow for …"
-    /// lasts `remember_for` (zero does not offer it) and dialogs wait
+    /// The agent's settings changed (`configure`): from now on dialogs wait
     /// `timeout`. A dialog already shown keeps what it was shown with. Ways
-    /// of asking that have no such settings ignore it.
-    fn set_timing(&self, _remember_for: Duration, _timeout: Duration) {}
+    /// of asking that have no such setting ignore it.
+    fn set_timeout(&self, _timeout: Duration) {}
 }
 
 /// Dialogs implemented with `zenity`.
 #[derive(Debug, Clone)]
 pub struct ZenityUi {
-    /// How long "Allow for …" lasts; zero hides that button.
-    pub remember_for: Duration,
     /// How long a dialog waits before giving up (deny / cancel).
     pub timeout: Duration,
 }
@@ -239,23 +231,10 @@ const DIALOG_ENV: [&str; 10] = [
     "LANGUAGE",
 ];
 
-/// Room the agent reserves in a dialog for the note explaining "Allow for …"
-/// (see [`remember_note`]).
-pub const REMEMBER_NOTE_MAX: usize = 240;
-
 /// Longest text an approval or prompt dialog may contain. The agent refuses
 /// requests whose dialog would be longer: the human must be able to read all
 /// of it.
 pub const MAX_DIALOG_CHARS: usize = 4000;
-
-/// The note shown next to the "Allow for …" button.
-pub fn remember_note(label: &str, duration: Duration) -> String {
-    format!(
-        "\n\n“{label}” lets identical requests run without asking for {} — even if \
-         they read different input or files. Prefer “Allow once”.",
-        format_duration(duration)
-    )
-}
 
 /// Exit status zenity uses for a timeout.
 const ZENITY_TIMEOUT: i32 = 5;
@@ -324,10 +303,10 @@ fn typed_from(captured: Option<DialogExit>) -> anyhow::Result<Typed> {
 /// What zenity's question dialog answered, from how it ended
 /// ([`decision_from`]): `None`, the requester went away and the dialog was
 /// taken down.
-fn approval_from(captured: Option<DialogExit>, remember: Option<(&str, Duration)>) -> Decision {
+fn approval_from(captured: Option<DialogExit>) -> Decision {
     match captured {
         None => Decision::RequesterGone,
-        Some((status, output)) => decision_from(status, &output, remember),
+        Some((status, output)) => decision_from(status, &output),
     }
 }
 
@@ -372,22 +351,15 @@ pub fn capture_through_socket(
     }
 }
 
-/// Interpret zenity's answer to a question dialog. Only two exact outcomes
-/// allow anything: status 0 with no output ("Allow once"), and status 1 with
-/// the exact label of the extra button when one was offered. Everything else
+/// Interpret zenity's answer to a question dialog. Only one exact outcome
+/// allows anything: status 0 with no output but line breaks, if any ("Allow
+/// once"). Everything else
 /// — Deny, closing the window, a timeout, an unexpected status or output — is
 /// a denial; a timeout is told apart as [`Decision::TimedOut`].
-pub fn decision_from(
-    status: Option<i32>,
-    output: &[u8],
-    remember: Option<(&str, Duration)>,
-) -> Decision {
-    let printed = String::from_utf8_lossy(output);
-    let printed = printed.trim_end_matches('\n');
-    match (status, remember) {
-        (Some(0), _) if printed.is_empty() => Decision::AllowOnce,
-        (Some(1), Some((label, duration))) if printed == label => Decision::AllowFor(duration),
-        (Some(ZENITY_TIMEOUT), _) => Decision::TimedOut,
+pub fn decision_from(status: Option<i32>, output: &[u8]) -> Decision {
+    match status {
+        Some(0) if output.iter().all(|b| *b == b'\n') => Decision::AllowOnce,
+        Some(ZENITY_TIMEOUT) => Decision::TimedOut,
         _ => Decision::Deny,
     }
 }
@@ -415,11 +387,7 @@ impl Ui for ZenityUi {
         request: &ApprovalRequest,
         requester: Connection<'_>,
     ) -> anyhow::Result<Decision> {
-        let remember_label = format!("Allow for {}", format_duration(self.remember_for));
-        let offer_remember = request.can_remember && !self.remember_for.is_zero();
-
-        let note = offer_remember.then(|| remember_note(&remember_label, self.remember_for));
-        let text = approval_markup(request, note.as_deref());
+        let text = approval_markup(request);
         let mut cmd = self.command(&request.title)?;
         cmd.arg("--question")
             // Pango markup built by `approval_markup`: every value in it went
@@ -428,12 +396,8 @@ impl Ui for ZenityUi {
             .arg(format!("--text={text}"))
             .arg("--ok-label=Allow once")
             .arg("--cancel-label=Deny");
-        if offer_remember {
-            cmd.arg(format!("--extra-button={remember_label}"));
-        }
         let captured = capture_through_socket(cmd, self.deadline(), requester)?;
-        let remember = offer_remember.then_some((remember_label.as_str(), self.remember_for));
-        Ok(approval_from(captured, remember))
+        Ok(approval_from(captured))
     }
 }
 
@@ -553,10 +517,6 @@ const SMALL_COLUMNS: usize = metrics::WIDTH * 100 / (metrics::PROSE * 83);
 /// Columns of monospaced text per line.
 pub const MONO_COLUMNS: usize = metrics::WIDTH / metrics::MONO;
 
-/// Height reserved for the "Allow for" note: six lines, a margin over the two
-/// the longest note takes by the estimate (a test checks that it fits).
-pub const REMEMBER_NOTE_HEIGHT: usize = metrics::GAP + 6 * metrics::SMALL;
-
 /// Lines `text` takes when wrapped at `columns`, each character `width`
 /// columns wide. It breaks only after spaces — Pango may break at more
 /// places, which only saves lines — and anywhere in a word longer than a
@@ -601,8 +561,7 @@ pub fn mono_lines(text: &str) -> usize {
 }
 
 /// An estimate, erring high, of the height in pixels of the content of
-/// [`approval_markup`] without the "Allow for" note (see
-/// [`REMEMBER_NOTE_HEIGHT`]). The headline, explanation, labels and facts are
+/// [`approval_markup`]. The headline, explanation, labels and facts are
 /// Rusthorse's own text and measured as ordinary prose; details are
 /// monospaced; warnings may quote the requester and are measured at the
 /// widest character.
@@ -632,15 +591,10 @@ pub fn approval_height(request: &ApprovalRequest) -> usize {
     height
 }
 
-/// With zenity, the height of an approval dialog — counting the "Allow for"
-/// note if it may be offered — when it is too tall to read at once.
+/// With zenity, the height of an approval dialog when it is too tall to read
+/// at once.
 pub fn approval_too_tall(request: &ApprovalRequest) -> Option<usize> {
-    let note = if request.can_remember {
-        REMEMBER_NOTE_HEIGHT
-    } else {
-        0
-    };
-    let height = approval_height(request) + note;
+    let height = approval_height(request);
     (height > metrics::MAX_HEIGHT).then_some(height)
 }
 
@@ -660,11 +614,11 @@ pub fn prompt_height(message: &str) -> usize {
 
 /// The approval dialog as Pango markup: the headline, the explanation, one
 /// block per detail (a small label over a monospaced value), the facts in one
-/// quieter line, the warnings in bold and the "Allow for" note, if any.
+/// quieter line, and the warnings in bold.
 /// Secondary text is dimmed with `alpha`, a transparency of the theme's own
 /// text colour, so it reads on light and dark themes alike. Every string goes
 /// through [`markup_text`], so nothing a requester controls can add a tag.
-pub fn approval_markup(request: &ApprovalRequest, note: Option<&str>) -> String {
+pub fn approval_markup(request: &ApprovalRequest) -> String {
     let mut out = format!(
         "<span size=\"x-large\" weight=\"bold\">{}</span>\n",
         markup_text(&request.summary)
@@ -698,13 +652,6 @@ pub fn approval_markup(request: &ApprovalRequest, note: Option<&str>) -> String 
     for warning in &request.warnings {
         out.push_str(GAP);
         out.push_str(&format!("<b>⚠  {}</b>\n", markup_text(warning)));
-    }
-    if let Some(note) = note {
-        out.push_str(GAP);
-        out.push_str(&format!(
-            "<span size=\"small\" alpha=\"70%\">{}</span>\n",
-            markup_text(note.trim())
-        ));
     }
     out.truncate(out.trim_end_matches('\n').len());
     out
@@ -965,38 +912,48 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_as_tall_as_the_limit_fits() {
+        // Details and warning lines have different heights: some mix of them
+        // is exactly as tall as the limit.
+        let request = |details: usize, lines: usize| ApprovalRequest {
+            title: "Rusthorse".into(),
+            summary: "A request".into(),
+            command: None,
+            explanation: String::new(),
+            details: vec![("Label".into(), "value".into()); details],
+            facts: vec![],
+            warnings: vec!["warning".into(); lines],
+        };
+        let heights: Vec<(usize, ApprovalRequest)> = (0..20)
+            .flat_map(|d| (0..60).map(move |l| request(d, l)))
+            .map(|r| (approval_height(&r), r))
+            .collect();
+        let (_, at) = heights
+            .iter()
+            .find(|(h, _)| *h == metrics::MAX_HEIGHT)
+            .expect("one as tall as the limit");
+        assert_eq!(approval_too_tall(at), None);
+        let (above, over) = heights
+            .iter()
+            .filter(|(h, _)| *h > metrics::MAX_HEIGHT)
+            .min_by_key(|(h, _)| *h)
+            .expect("one above it");
+        assert_eq!(approval_too_tall(over), Some(*above));
+    }
+
+    #[test]
     fn only_exact_zenity_results_approve() {
-        let ten = Duration::from_secs(600);
-        let remember = Some(("Allow for 10m", ten));
-        assert_eq!(decision_from(Some(0), b"", None), Decision::AllowOnce);
-        assert_eq!(decision_from(Some(0), b"", remember), Decision::AllowOnce);
-        assert_eq!(
-            decision_from(Some(1), b"Allow for 10m\n", remember),
-            Decision::AllowFor(ten)
-        );
-        // Extra button not offered, or a different label: deny.
-        assert_eq!(
-            decision_from(Some(1), b"Allow for 10m\n", None),
-            Decision::Deny
-        );
-        assert_eq!(
-            decision_from(Some(1), b"Allow for 1h\n", remember),
-            Decision::Deny
-        );
+        assert_eq!(decision_from(Some(0), b""), Decision::AllowOnce);
+        assert_eq!(decision_from(Some(0), b"\n"), Decision::AllowOnce);
+        assert_eq!(decision_from(Some(0), b" \n"), Decision::Deny);
         // Deny, timeout, crash, unexpected output.
-        assert_eq!(decision_from(Some(1), b"", remember), Decision::Deny);
-        assert_eq!(decision_from(Some(5), b"", remember), Decision::TimedOut);
-        assert_eq!(decision_from(Some(5), b"", None), Decision::TimedOut);
-        assert_eq!(
-            decision_from(Some(5), b"Allow for 10m\n", remember),
-            Decision::TimedOut
-        );
-        assert_eq!(decision_from(None, b"", remember), Decision::Deny);
-        assert_eq!(
-            decision_from(Some(0), b"surprise", remember),
-            Decision::Deny
-        );
-        assert_eq!(decision_from(Some(255), b"", remember), Decision::Deny);
+        assert_eq!(decision_from(Some(1), b""), Decision::Deny);
+        assert_eq!(decision_from(Some(1), b"Allow for 1h\n"), Decision::Deny);
+        assert_eq!(decision_from(Some(5), b""), Decision::TimedOut);
+        assert_eq!(decision_from(Some(5), b"surprise"), Decision::TimedOut);
+        assert_eq!(decision_from(None, b""), Decision::Deny);
+        assert_eq!(decision_from(Some(0), b"surprise"), Decision::Deny);
+        assert_eq!(decision_from(Some(255), b""), Decision::Deny);
     }
 
     #[test]
@@ -1017,29 +974,15 @@ mod tests {
         ));
         assert!(typed_from(ended(3, b"")).is_err());
         assert!(typed_from(Some((None, Zeroizing::new(Vec::new())))).is_err());
-        assert_eq!(approval_from(ended(0, b""), None), Decision::AllowOnce);
-        assert_eq!(approval_from(ended(1, b""), None), Decision::Deny);
+        assert_eq!(approval_from(ended(0, b"")), Decision::AllowOnce);
+        assert_eq!(approval_from(ended(1, b"")), Decision::Deny);
         // Taken down because the requester went away: neither a timeout nor
         // a denial, so that the agent records it as such and does not answer.
         assert!(matches!(
             typed_from(None).expect("gone"),
             Typed::RequesterGone
         ));
-        assert_eq!(approval_from(None, None), Decision::RequesterGone);
-    }
-
-    #[test]
-    fn the_remember_note_fits_its_reserved_room() {
-        let label = format!(
-            "Allow for {}",
-            format_duration(Duration::from_secs(359_999))
-        );
-        let note = remember_note(&label, Duration::from_secs(359_999));
-        assert!(
-            note.chars().count() <= REMEMBER_NOTE_MAX,
-            "{}",
-            note.chars().count()
-        );
+        assert_eq!(approval_from(None), Decision::RequesterGone);
     }
 
     #[test]
@@ -1059,7 +1002,6 @@ mod tests {
             details: vec![("Command".into(), "echo ok\nSecrets: none".into())],
             facts: Vec::new(),
             warnings: vec!["careful".into()],
-            can_remember: true,
         };
         let text = approval_text(&request);
         assert!(text.contains("Command: echo ok\\u{a}Secrets: none\n"));
@@ -1067,11 +1009,10 @@ mod tests {
     }
 
     /// The tags `approval_markup` writes itself.
-    const OUR_TAGS: [&str; 9] = [
+    const OUR_TAGS: [&str; 8] = [
         "<span size=\"x-large\" weight=\"bold\">",
         "<span alpha=\"70%\">",
         "<span size=\"small\" alpha=\"70%\" weight=\"bold\">",
-        "<span size=\"small\" alpha=\"70%\">",
         "<span size=\"5000\">",
         "</span>",
         "<tt>",
@@ -1136,13 +1077,12 @@ mod tests {
                 ],
                 facts: vec![("Input".into(), value.into())],
                 warnings: vec![value.into()],
-                can_remember: true,
             };
-            let markup = approval_markup(&request, Some(value));
+            let markup = approval_markup(&request);
             let text = shown(&markup);
             let seen = dialog_text(value);
             // Every value is shown exactly, as text, everywhere it appears.
-            assert_eq!(text.matches(&seen).count(), 7, "{markup}");
+            assert_eq!(text.matches(&seen).count(), 6, "{markup}");
             assert!(text.contains(&format!("Headline {seen}")));
             assert!(text.contains(&format!("⚠  {seen}")));
         }
@@ -1161,9 +1101,8 @@ mod tests {
             )],
             facts: Vec::new(),
             warnings: Vec::new(),
-            can_remember: false,
         };
-        let markup = approval_markup(&request, None);
+        let markup = approval_markup(&request);
         assert!(!markup.contains('\u{2028}'));
         assert!(markup.contains("&#92;u{2028}"));
         // Shown as escapes, the value is long: the estimate counts its lines.
@@ -1203,11 +1142,9 @@ mod tests {
             warnings: vec![
                 "These variables can change what the program executes: GIT_SSH_COMMAND=ssh".into(),
             ],
-            can_remember: true,
         };
         // A long command line (800 of the 1000 characters a run request may
-        // have) fits with the "Allow for" note, whether it is made of
-        // ordinary words or is one long word.
+        // have) fits, whether it is made of ordinary words or is one long word.
         let words: String =
             "curl -sS -H 'Authorization: Bearer $TOKEN' https://api.example.com/v1/items "
                 .repeat(11)
@@ -1215,11 +1152,11 @@ mod tests {
                 .take(800)
                 .collect();
         for command in [words, "x".repeat(800)] {
-            let height = approval_height(&request(command)) + REMEMBER_NOTE_HEIGHT;
+            let height = approval_height(&request(command));
             assert!(height <= metrics::MAX_HEIGHT, "{height}");
         }
         // A short one leaves room for 15 more lines of command.
-        let short = approval_height(&request("true".into())) + REMEMBER_NOTE_HEIGHT;
+        let short = approval_height(&request("true".into()));
         assert!(short + 15 * metrics::TEXT <= metrics::MAX_HEIGHT, "{short}");
     }
 
@@ -1275,25 +1212,12 @@ mod tests {
             details: Vec::new(),
             facts: Vec::new(),
             warnings: vec![warning],
-            can_remember: false,
         };
         // One "W" fits on the sign's line; ten lines of them, one word too
         // long for it, start on the next line.
         let one = approval_height(&request("W".into()));
         let ten = approval_height(&request("W".repeat(TEXT_COLUMNS * 10)));
         assert_eq!(ten - one, 10 * metrics::TEXT);
-    }
-
-    #[test]
-    fn the_longest_remember_note_fits_its_reserved_height() {
-        let duration = Duration::from_secs(359_999);
-        let label = format!("Allow for {}", format_duration(duration));
-        let note = remember_note(&label, duration);
-        let lines = text_lines(note.trim(), SMALL_COLUMNS);
-        assert!(
-            metrics::GAP + lines * metrics::SMALL <= REMEMBER_NOTE_HEIGHT,
-            "{lines} lines"
-        );
     }
 
     #[test]
@@ -1342,9 +1266,8 @@ mod tests {
                 ("Output".into(), "redacted".into()),
             ],
             warnings: vec!["careful".into()],
-            can_remember: false,
         };
-        let markup = approval_markup(&request, None);
+        let markup = approval_markup(&request);
         assert!(markup.starts_with(
             "<span size=\"x-large\" weight=\"bold\">Run a command with your secrets?</span>\n"
         ));

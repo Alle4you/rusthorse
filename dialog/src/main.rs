@@ -342,7 +342,6 @@ fn approval_window(
         command,
         details,
         facts,
-        remember,
     } = &request.dialog
     else {
         unreachable!("an approval request");
@@ -370,18 +369,8 @@ fn approval_window(
         }
         body.append(&card(&rows, 14));
     }
-    if let Some(remember) = remember {
-        body.append(&label(
-            &remember.note,
-            &["dim-label", "caption"],
-            0.0,
-            false,
-        ));
-    }
-
     let deny = gtk::Button::with_label("Deny");
     let once = gtk::Button::with_label("Allow once");
-    let for_n = remember.as_ref().map(|r| gtk::Button::with_label(&r.label));
     // Says why Allow is disabled while the end of the content has not been
     // reached; overlay scrollbars only show when the pointer is over them.
     let hint = label(
@@ -393,24 +382,21 @@ fn approval_window(
     hint.set_valign(gtk::Align::Center);
     hint.set_wrap(false);
     hint.set_visible(false);
-    let mut buttons: Vec<gtk::Widget> =
-        vec![deny.clone().upcast(), spacer(), hint.clone().upcast()];
-    if let Some(button) = &for_n {
-        buttons.push(button.clone().upcast());
-    }
-    buttons.push(once.clone().upcast());
+    let buttons: Vec<gtk::Widget> = vec![
+        deny.clone().upcast(),
+        spacer(),
+        hint.clone().upcast(),
+        once.clone().upcast(),
+    ];
     let refs: Vec<&gtk::Widget> = buttons.iter().collect();
     let (window, scroller) = window(app, &request.title, "Approval required", &body, &refs);
 
     // Approval waits until the end of the content has been in view once.
     let reached = Rc::new(Cell::new(false));
-    let allow: Vec<gtk::Button> = std::iter::once(once.clone()).chain(for_n.clone()).collect();
-    for button in &allow {
-        button.set_sensitive(false);
-    }
+    once.set_sensitive(false);
     let adjustment = scroller.vadjustment();
     let update = {
-        let (reached, allow, hint) = (Rc::clone(&reached), allow.clone(), hint.clone());
+        let (reached, once, hint) = (Rc::clone(&reached), once.clone(), hint.clone());
         move |adjustment: &gtk::Adjustment| {
             let in_view = end_in_view(
                 adjustment.value(),
@@ -420,9 +406,7 @@ fn approval_window(
             if in_view == Some(true) {
                 reached.set(true);
             }
-            for button in &allow {
-                button.set_sensitive(reached.get());
-            }
+            once.set_sensitive(reached.get());
             // Only once laid out, so that it does not flash on dialogs that fit.
             hint.set_visible(in_view.is_some() && !reached.get());
         }
@@ -438,14 +422,6 @@ fn approval_window(
             outcome2.answer(&app2, Reply::AllowOnce);
         }
     });
-    if let Some(button) = &for_n {
-        let (app3, outcome3, reached3) = (app.clone(), Rc::clone(outcome), Rc::clone(&reached));
-        button.connect_clicked(move |_| {
-            if reached3.get() {
-                outcome3.answer(&app3, Reply::AllowFor);
-            }
-        });
-    }
     on_dismiss(&window, app, outcome, Reply::Deny);
     window.set_default_widget(Some(&deny));
     let deny2 = deny.clone();
@@ -525,7 +501,6 @@ fn entry_window(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusthorse::dialog_protocol::Remember;
 
     fn request() -> Request {
         Request {
@@ -540,10 +515,6 @@ mod tests {
                 command: Some("true".into()),
                 details: Vec::new(),
                 facts: Vec::new(),
-                remember: Some(Remember {
-                    label: "Allow for 15m".into(),
-                    note: "note".into(),
-                }),
             },
         }
     }

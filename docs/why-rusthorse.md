@@ -171,8 +171,7 @@ name, not its contents or the files and plugins it loads, and its lists of
 destination and risky variables cannot be complete. The check after your
 answer compares which file and which directory they are, not what they
 contain, and a swap in the instant between that check and the start of the
-command is not prevented ([L4][limits]). Remembered approvals, off by
-default, run identical requests without a dialog ([L8][limits]).
+command is not prevented ([L4][limits]).
 
 ### Output with the value removed
 
@@ -204,7 +203,7 @@ the URL's origin, which you approve in the dialog, and nowhere else. A grant
 ends with the command, or before: on `rusthorse lock`, `rusthorse grants
 revoke`, a change to the entry, the end of its lifetime (12 hours by
 default, at most 24), or an automatic lock with `--broker-locks end`; a
-request limit is optional. Grants are never remembered; each admitted
+request limit is optional. Another run needs another approval; each admitted
 request is recorded before it is forwarded.
 
 **Where it stops.** You approve an origin, not paths or operations, so the
@@ -233,7 +232,7 @@ restricts access by it.
 **Where it stops.** Metadata is visible by design, so secrets do not belong
 in those fields ([L6][limits]), and the guide is advice that binds nothing:
 any client, an AI agent too, can ask for a value with `rusthorse reveal`,
-which prints it once you approve (never remembered). In both programs,
+which prints it once you approve (each time). In both programs,
 metadata is readable without a prompt while the database is unlocked, though
 KeePassXC's Secret Service exposes only the group you chose and the sets
 differ: Rusthorse withholds notes and every protected field, while
@@ -326,7 +325,7 @@ tests use a fake Secret Service, and no import from KWallet is recorded.
 | Who asks? | Any client on your session bus, once enabled | You, from KeePassXC's window | Any process that reaches `ssh-agent`'s socket | Any process of your user, through Rusthorse's agent | The same |
 | What does the asker receive? | The value | Not applicable; the started command gets the placeholders, `{PASSWORD}` included, as arguments | Signatures, not the key (`ssh-agent` behaviour) | The command's output (redacted by default) and exit status; the command gets the value | The same; the command gets a token |
 | What does the human see before deciding? | The client's executable and the entries; under Details, the process tree with command lines (source) | The command, `{PASSWORD}` masked, other placeholders resolved, cut at 400 characters (source) | Off by default (source); when on, what `ssh-askpass` shows, which the User Guide does not describe | Command line, program, directory, entries and variables, requester chain (unverified), destination variables, warnings | The same, and each grant's origin, base path (not a limit), end and request limit |
-| Can the decision be remembered, and for how long? | Yes, checked by default (source); while the client process and KeePassXC both run | Yes, in the entry; later launches start without a prompt | Not applicable; a key stays in `ssh-agent` until it is removed, on lock or after a lifetime if set | Only with **Allow for N** turned on (off by default, at most 8 hours), for identical requests | Never; one grant permits many requests until it ends |
+| Can the decision be remembered, and for how long? | Yes, checked by default (source); while the client process and KeePassXC both run | Yes, in the entry; later launches start without a prompt | Not applicable; a key stays in `ssh-agent` until it is removed, on lock or after a lifetime if set | No: each run is asked | Never; one grant permits many requests until it ends |
 | Is the command's output filtered? | Not applicable | No (source) | Not applicable | Yes by default: exact copies of values of 4 bytes or more | Yes by default, tokens included |
 | Is the use recorded? | A desktop notification for 10 s; no lasting log | The User Guide describes no record | The User Guide describes no record | Yes, in a log your user can edit; the exit record is best effort | Yes: the grant before the command starts, and each admitted request before it is forwarded (method label, never the path); completion and grant-end records are best effort |
 | What can it be used for? | Programs that read secrets through the Secret Service | A command you start yourself | SSH keys | A command that reads a secret from its environment | HTTPS APIs at public addresses that take the key literally in a request header |
@@ -353,9 +352,8 @@ The [threat model](threat-model.md) has every limit; these matter most here.
   activate dialog buttons ([L2][limits]).
 - **The requester is not verified**: the socket admits any process of your
   user, and the process chain shows names processes choose ([L9][limits]).
-- **Not every use gets a dialog**: remembered approvals, when on, repeat
-  without one, and a broker grant permits many requests after its one
-  ([L8][limits], [L25][limits]).
+- **Not every use gets a dialog**: a broker grant permits many requests
+  after its one ([L25][limits]).
 - **The broker fixes the origin, nothing narrower**; the token admits
   whoever holds it, it fits only clients that send it in a header, and by
   default automatic locks leave grants running ([L21][limits],

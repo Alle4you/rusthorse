@@ -107,8 +107,7 @@ Run the agent in the foreground. Normally started by the systemd unit
 
 ```
 rusthorse agent [--vault PATH] [--audit-log PATH] [--config PATH]
-                [--idle-timeout DURATION] [--remember DURATION]
-                [--dialog-timeout DURATION]
+                [--idle-timeout DURATION] [--dialog-timeout DURATION]
                 [--no-lock-on-suspend] [--no-lock-on-screen-lock]
 ```
 
@@ -116,7 +115,6 @@ rusthorse agent [--vault PATH] [--audit-log PATH] [--config PATH]
 |---|---|---|
 | `--config` | `$XDG_CONFIG_HOME/rusthorse/agent.toml` | The settings file (also `RUSTHORSE_AGENT_CONFIG`); see [Settings](#settings). |
 | `--idle-timeout` | `15m` | Lock after this much inactivity: `0` (never), or 1s to 24h. |
-| `--remember` | `0` (off) | Offer "Allow for DURATION" in `run` dialogs: `0`, or 1s to 8h. Off by default; read [ADR 0005](adr/0005-remembered-approvals-opt-in.md) before enabling it. |
 | `--dialog-timeout` | `2m` | Unanswered dialogs are denied (or cancelled) after this long: 15s to 5m. |
 | `--no-lock-on-suspend` | off | Do not lock when the computer is about to sleep. |
 | `--no-lock-on-screen-lock` | off | Do not lock when the session is locked or its screensaver starts. |
@@ -126,7 +124,7 @@ these bounds stops the agent's start (earlier builds accepted any).
 
 ### Settings
 
-The last five options are the agent's settings
+The last four options are the agent's settings
 ([ADR 0007, section 3](adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)).
 Each comes from its default, from the settings file, or from an explicit
 flag, which wins over the file. The file is TOML with these keys, each
@@ -134,7 +132,6 @@ optional; durations are written as the flags take them:
 
 ```toml
 idle_timeout = "30m"
-remember = "0"
 dialog_timeout = "1m"
 lock_on_suspend = true
 lock_on_screen_lock = true
@@ -151,7 +148,10 @@ replace the file) or through another user's link — the path is followed
 link by link, and the file read must be the one checked — larger than
 64 KiB, an unknown key, a wrong type, or a
 value out of bounds. The agent does not fall back to the defaults, which may
-protect less than what you set. It cannot tell a missing file from a removed
+protect less than what you set. One key of earlier builds is the exception:
+`remember` ("Allow for N", removed by
+[ADR 0014](adr/0014-no-remembered-approvals.md)) is ignored, whatever it
+holds, and gone from the file at the next change. The agent cannot tell a missing file from a removed
 one, so it saves the file only under directories nobody else can change; if
 `~/.config` is writable by its group, the manager's Apply says so and asks
 you to `chmod go-w` it.
@@ -162,7 +162,7 @@ value in its own dialog, and then saves the file — rewriting it whole,
 without comments, mode `0600`; a link at its path is replaced by the file;
 missing directories are created private, existing ones are left as they
 are — applies the
-change at once and forgets remembered approvals. A setting a flag fixes
+change at once. A setting a flag fixes
 cannot be changed there: remove the flag from the service and restart the
 agent. Edits by hand take effect at the agent's next start. Any program of
 yours can edit the file and restart the agent, so the dialog guards the
@@ -187,9 +187,9 @@ rusthorse status [--json]
 ```
 
 Shows the agent version, the vault path, whether it is locked, when it will
-lock itself, how many approvals are remembered, the agent's settings — the
+lock itself, the agent's settings — the
 file, then each setting in effect and where it comes from (`default`,
-`settings file`, `set by --remember`) — which program shows its
+`settings file`, `set by --dialog-timeout`) — which program shows its
 dialogs (the path of `rusthorse-dialog`, `zenity`, or `none:` and why), what
 else locks the vault, and the program file the agent runs (with a note if it
 was replaced since the agent started). From an agent that reports them, it
@@ -227,7 +227,7 @@ with the field empty uses one of them — it asks again, while one is left,
 without counting as a wrong password — and if
 nothing is ever typed the unlock counts as cancelled. Wrong passwords are
 recorded in the audit log; after three attempts the request fails. `lock`
-discards the decrypted vault and all remembered approvals immediately; so do
+discards the decrypted vault immediately; so do
 a suspend and a screen lock (see [`rusthorse agent`](#rusthorse-agent)).
 
 ## `rusthorse list`
@@ -541,13 +541,7 @@ allowed it at that moment. Interrupted in the instant after the agent's last
 check, as the command starts, it is noticed once the command has started,
 which is then terminated in the same way.
 
-If remembered approvals are on (`--remember`, the `remember` setting in
-`agent.toml`, or the manager's Settings page), the dialog also offers "Allow
-for …", which lets **identical** requests (same vault state, entries, command
-line, program, directory, input and output handling, and the complete
-environment) run without asking for that long. It does not cover what the
-command reads, so use it only for commands
-whose input you control. It never applies to a run with `--broker`.
+Every run is asked, also one identical to the last.
 
 Examples:
 
@@ -829,8 +823,7 @@ Exit status: 0, or 1 on an error.
 rusthorse reveal NAME [--notes]
 ```
 
-Prints the value (or, with `--notes`, the entry's notes) on standard output. Requires approval every time (it is
-never remembered). Meant for humans; automation and AI agents should use
+Prints the value (or, with `--notes`, the entry's notes) on standard output. Requires approval every time. Meant for humans; automation and AI agents should use
 `run`.
 
 There is deliberately no `copy` command: on X11 every program of your user
@@ -1105,11 +1098,13 @@ Commands that talk to the agent first check that it speaks the same protocol
 version (for `run`, a missing or incompatible agent exits with 125: the
 command did not run). After upgrading the binary, restart the agent
 (`systemctl --user restart rusthorse-agent`); until then those commands stop
-with an explanation instead of failing in confusing ways. A run with
-`--broker` is a request that an agent of an older protocol refuses whole,
-should one be met after that check (restarted in between): it never runs
-the command without its grants, or with grants that ignore the destinations
-and limits you approved. A profile that an earlier, unreleased version of the
+with an explanation instead of failing in confusing ways. `rusthorse status`
+answers all the same, with a warning on standard error: it leaves out what
+this version does not know, such as a setting that has since been removed. A
+run with `--broker` is a request that an agent of a protocol before 9 does not
+know and refuses whole, should one be met after that check (restarted in
+between): it never runs the command without its grants, or with grants that
+ignore the destinations and limits you approved. A profile that an earlier, unreleased version of the
 broker stored in an entry (`Rusthorse.Broker`) stays there as an ordinary
 field and is never used; nothing needs to be done about it.
 

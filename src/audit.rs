@@ -28,7 +28,8 @@ pub struct AuditEvent {
     /// What was attempted: `unlock`, `lock`, `run`, `run_exit`, `reveal`, ...;
     /// for the credential broker (ADR 0013), `grant` and `broker_request`.
     pub action: String,
-    /// How it ended: `allowed_once`, `allowed_remembered`, `denied`,
+    /// How it ended: `allowed_once` (earlier versions also wrote
+    /// `allowed_for_…` and `allowed_remembered`), `denied`,
     /// `timed_out` (nobody answered the dialog), `cancelled`, ...
     ///
     /// A `grant` record is `created` (before the command starts) or `ended`.

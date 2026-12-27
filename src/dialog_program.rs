@@ -20,14 +20,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 
-use crate::dialog_protocol::{self as wire, Answer, Dialog, Remember, Reply, Request};
+use crate::dialog_protocol::{self as wire, Answer, Dialog, Reply, Request};
 use crate::helper_program;
 use crate::supervise::{Exit, GRACE, Supervised, is_gone, read_by, read_frame_by, write_all_by};
 use crate::ui::{
     ApprovalRequest, Connection, Decision, Prompt, Typed, Ui, ZenityUi, dialog_env, dialog_text,
-    remember_note,
 };
-use crate::util::format_duration;
 
 // Every helper program is found and checked the same way; these keep their
 // names here for the callers of this module.
@@ -256,19 +254,13 @@ fn explain(child: &Supervised, error: anyhow::Error, deadline: Instant) -> anyho
 }
 
 /// The decision an approval reply stands for — no reply: the requester went
-/// away and the dialog was taken down ([`exchange`]). `offered` tells
-/// whether "Allow for N" was offered.
-pub fn decision(
-    reply: Option<Reply>,
-    offered: bool,
-    remember_for: Duration,
-) -> anyhow::Result<Decision> {
+/// away and the dialog was taken down ([`exchange`]).
+pub fn decision(reply: Option<Reply>) -> anyhow::Result<Decision> {
     let Some(reply) = reply else {
         return Ok(Decision::RequesterGone);
     };
     Ok(match reply {
         Reply::AllowOnce => Decision::AllowOnce,
-        Reply::AllowFor if offered => Decision::AllowFor(remember_for),
         Reply::Deny => Decision::Deny,
         Reply::TimedOut => Decision::TimedOut,
         other => bail!("the dialog program gave an answer that was not offered ({other:?})"),
@@ -300,42 +292,22 @@ fn pairs(pairs: &[(String, String)]) -> Vec<(String, String)> {
 /// to the agent, zenity when it is not.
 #[derive(Debug)]
 pub struct DesktopUi {
-    /// How long "Allow for …" lasts and how long a dialog waits: settings
-    /// of the agent, which `configure` changes while it runs
-    /// ([`Ui::set_timing`]). Each dialog uses those of the moment it starts.
-    timing: std::sync::Mutex<Timing>,
-}
-
-/// See [`DesktopUi`].
-#[derive(Debug, Clone, Copy)]
-struct Timing {
-    /// How long "Allow for …" lasts; zero hides that button.
-    remember_for: Duration,
-    /// How long a dialog waits before giving up.
-    timeout: Duration,
+    /// How long a dialog waits: a setting of the agent, which `configure`
+    /// changes while it runs ([`Ui::set_timeout`]). Each dialog uses that of
+    /// the moment it starts.
+    timeout: std::sync::Mutex<Duration>,
 }
 
 impl DesktopUi {
-    /// Dialogs that offer "Allow for `remember_for`" (zero: not at all) and
-    /// wait `timeout` for an answer.
-    pub fn new(remember_for: Duration, timeout: Duration) -> Self {
+    /// Dialogs that wait `timeout` for an answer.
+    pub fn new(timeout: Duration) -> Self {
         DesktopUi {
-            timing: std::sync::Mutex::new(Timing {
-                remember_for,
-                timeout,
-            }),
+            timeout: std::sync::Mutex::new(timeout),
         }
     }
 
-    fn timing(&self) -> Timing {
-        *self.timing.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn zenity(timing: Timing) -> ZenityUi {
-        ZenityUi {
-            remember_for: timing.remember_for,
-            timeout: timing.timeout,
-        }
+    fn timeout(&self) -> Duration {
+        *self.timeout.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn show(
@@ -374,7 +346,7 @@ impl DesktopUi {
     }
 
     fn entry(&self, prompt: &Prompt, requester: Connection<'_>) -> anyhow::Result<Typed> {
-        let timing = self.timing();
+        let timeout = self.timeout();
         match locate() {
             Located::Absent(_) => {
                 // The agent checked the height only if it expected zenity:
@@ -382,7 +354,7 @@ impl DesktopUi {
                 if let Some(height) = crate::ui::prompt_too_tall(prompt) {
                     bail!("this dialog would be too tall to read at once ({height} pixels)");
                 }
-                Self::zenity(timing).master_password(prompt, requester)
+                ZenityUi { timeout }.master_password(prompt, requester)
             }
             Located::Unusable(why) => bail!("cannot show the dialog: {why}"),
             Located::Program(program) => {
@@ -394,7 +366,7 @@ impl DesktopUi {
                     field: dialog_text(&prompt.field),
                     confirm: dialog_text(&prompt.confirm),
                 };
-                typed(self.show(&program, &prompt.title, dialog, timing.timeout, requester)?)
+                typed(self.show(&program, &prompt.title, dialog, timeout, requester)?)
             }
         }
     }
@@ -414,7 +386,7 @@ impl Ui for DesktopUi {
         request: &ApprovalRequest,
         requester: Connection<'_>,
     ) -> anyhow::Result<Decision> {
-        let timing = self.timing();
+        let timeout = self.timeout();
         match locate() {
             Located::Absent(_) => {
                 // The agent checked the height only if it expected zenity:
@@ -422,13 +394,10 @@ impl Ui for DesktopUi {
                 if let Some(height) = crate::ui::approval_too_tall(request) {
                     bail!("this dialog would be too tall to read at once ({height} pixels)");
                 }
-                Self::zenity(timing).approve(request, requester)
+                ZenityUi { timeout }.approve(request, requester)
             }
             Located::Unusable(why) => bail!("cannot show the dialog: {why}"),
             Located::Program(program) => {
-                let offered = request.can_remember && !timing.remember_for.is_zero();
-                let label = format!("Allow for {}", format_duration(timing.remember_for));
-                let note = remember_note(&label, timing.remember_for);
                 let dialog = Dialog::Approval {
                     headline: dialog_text(&request.summary),
                     explanation: dialog_text(&request.explanation),
@@ -436,14 +405,9 @@ impl Ui for DesktopUi {
                     command: request.command.as_deref().map(dialog_text),
                     details: pairs(&request.details),
                     facts: pairs(&request.facts),
-                    remember: offered.then(|| Remember {
-                        label: dialog_text(&label),
-                        note: dialog_text(note.trim()),
-                    }),
                 };
-                let reply =
-                    self.show(&program, &request.title, dialog, timing.timeout, requester)?;
-                decision(reply, offered, timing.remember_for)
+                let reply = self.show(&program, &request.title, dialog, timeout, requester)?;
+                decision(reply)
             }
         }
     }
@@ -452,11 +416,8 @@ impl Ui for DesktopUi {
         !matches!(locate(), Located::Program(_))
     }
 
-    fn set_timing(&self, remember_for: Duration, timeout: Duration) {
-        *self.timing.lock().unwrap_or_else(|p| p.into_inner()) = Timing {
-            remember_for,
-            timeout,
-        };
+    fn set_timeout(&self, timeout: Duration) {
+        *self.timeout.lock().unwrap_or_else(|p| p.into_inner()) = timeout;
     }
 }
 
@@ -480,7 +441,6 @@ mod tests {
                 command: Some("true".into()),
                 details: Vec::new(),
                 facts: Vec::new(),
-                remember: None,
             },
         }
     }
@@ -771,19 +731,13 @@ mod tests {
 
     #[test]
     fn only_offered_answers_count() {
-        let ten = Duration::from_secs(600);
         assert_eq!(
-            decision(Some(Reply::AllowOnce), false, ten).expect("once"),
+            decision(Some(Reply::AllowOnce)).expect("once"),
             Decision::AllowOnce
         );
-        assert_eq!(
-            decision(Some(Reply::AllowFor), true, ten).expect("for"),
-            Decision::AllowFor(ten)
-        );
-        assert!(decision(Some(Reply::AllowFor), false, ten).is_err());
-        assert!(decision(Some(Reply::Cancel), true, ten).is_err());
+        assert!(decision(Some(Reply::Cancel)).is_err());
         let text = || SecretString::new("t".into());
-        assert!(decision(Some(Reply::Typed { text: text() }), true, ten).is_err());
+        assert!(decision(Some(Reply::Typed { text: text() })).is_err());
         assert!(matches!(
             typed(Some(Reply::Typed { text: text() })).expect("typed"),
             Typed::Value(_)
@@ -796,10 +750,7 @@ mod tests {
             Typed::Cancelled
         ));
         // No reply: the requester went away and the dialog was taken down.
-        assert_eq!(
-            decision(None, true, ten).expect("gone"),
-            Decision::RequesterGone
-        );
+        assert_eq!(decision(None).expect("gone"), Decision::RequesterGone);
         assert!(matches!(typed(None).expect("gone"), Typed::RequesterGone));
     }
 

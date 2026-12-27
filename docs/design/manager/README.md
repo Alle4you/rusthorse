@@ -10,7 +10,8 @@ implementations or security guarantees. In particular, locking alone cannot
 ensure exclusive access for KeePassXC, and the restore it simulates will not
 be built: a backup is restored by hand (ADR 0007, amended 2026-11-10).
 Its page of remembered approvals and its "Edit in KeePassXC" will not be
-built either (ADR 0007, amended 2026-11-19).
+built either (ADR 0007, amended 2026-11-19), and the "Allow for" setting it
+shows was removed (ADR 0014).
 
 [ADR 0007](../../adr/0007-visual-manager.md) defines the implementation and
 milestones, including deliberate differences from this reference. The chosen

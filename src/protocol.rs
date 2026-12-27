@@ -66,7 +66,12 @@ use crate::broker_grant::{AutomaticLocks, GrantLimits};
 /// 11: the entry kind `ssh-key` (ADR 0008, amended): a new value of `kind`.
 /// A version-10 agent refuses a request that names it, and a version-10
 /// client cannot read a list that holds such an entry.
-pub const PROTOCOL_VERSION: u32 = 11;
+///
+/// 12: approvals are never remembered (ADR 0014):
+/// `status.remembered_approvals`, `status.settings.remember_secs` and
+/// `configure`'s `remember_secs` are gone. A version-12 agent refuses a
+/// `configure` that names it.
+pub const PROTOCOL_VERSION: u32 = 12;
 
 // Clients trust that errors other than `outcome_unknown` mean nothing changed
 // (version 3 and later, N31), and that an approval for `reveal.purpose` says
@@ -74,8 +79,9 @@ pub const PROTOCOL_VERSION: u32 = 11;
 // paste for `copy`), that the agent keeps an entry's `kind` (version 5), and
 // that a run through the broker goes where it names (version 9), and that
 // the agent knows the kind `ssh-key`, which its clients send and read
-// (version 11). The version must never go back below 11.
-const _: () = assert!(PROTOCOL_VERSION >= 11);
+// (version 11), and that every approval is asked (version 12). The version
+// must never go back below 12.
+const _: () = assert!(PROTOCOL_VERSION >= 12);
 
 /// Largest accepted frame body, in bytes.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -133,7 +139,7 @@ pub enum Request {
     /// path. The agent asks the human for the new master password (twice) in
     /// its own dialogs; the new vault is left unlocked.
     CreateVault,
-    /// Lock the vault and forget remembered approvals.
+    /// Lock the vault.
     Lock,
     /// List entries (metadata only).
     List,
@@ -267,9 +273,6 @@ pub struct SettingsChange {
     /// Lock after this much time without use; `0` never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
-    /// How long "Allow for …" lasts in `run` dialogs; `0` does not offer it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remember_secs: Option<u64>,
     /// How long a dialog waits for an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog_timeout_secs: Option<u64>,
@@ -290,7 +293,6 @@ impl SettingsChange {
         let secs = |s: Option<u64>| s.map(|s| Value::Duration(std::time::Duration::from_secs(s)));
         for (key, value) in [
             (Key::IdleTimeout, secs(self.idle_timeout_secs)),
-            (Key::Remember, secs(self.remember_secs)),
             (Key::DialogTimeout, secs(self.dialog_timeout_secs)),
             (Key::LockOnSuspend, self.lock_on_suspend.map(Value::Switch)),
             (
@@ -323,8 +325,6 @@ pub struct SettingsInfo {
     pub file: String,
     /// Lock after this much time without use, in seconds; `0` never.
     pub idle_timeout_secs: SettingInfo<u64>,
-    /// How long "Allow for …" lasts, in seconds; `0` is off.
-    pub remember_secs: SettingInfo<u64>,
     /// How long a dialog waits for an answer, in seconds.
     pub dialog_timeout_secs: SettingInfo<u64>,
     /// Whether the vault locks when the computer suspends.
@@ -343,10 +343,6 @@ impl SettingsInfo {
             idle_timeout_secs: SettingInfo {
                 value: settings.idle_timeout.as_secs(),
                 source: sources.source(Key::IdleTimeout),
-            },
-            remember_secs: SettingInfo {
-                value: settings.remember.as_secs(),
-                source: sources.source(Key::Remember),
             },
             dialog_timeout_secs: SettingInfo {
                 value: settings.dialog_timeout.as_secs(),
@@ -1058,8 +1054,6 @@ pub struct StatusInfo {
     /// Seconds until the vault locks itself, when unlocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locks_in_secs: Option<u64>,
-    /// Number of approvals currently remembered.
-    pub remembered_approvals: usize,
     /// The program file the agent runs, as the kernel reports it; it ends in
     /// ` (deleted)` when that file was replaced or removed after the agent
     /// started (an upgrade without a restart).
@@ -1561,7 +1555,6 @@ mod tests {
             locked: true,
             idle_timeout_secs: 0,
             locks_in_secs: None,
-            remembered_approvals: 0,
             agent_executable: "/bin/x".into(),
             agent_executable_id: None,
             agent_executable_replaced: None,
@@ -2136,6 +2129,45 @@ mod tests {
         }))
         .expect("old status");
         assert_eq!((status.broker, status.grants), (None, None));
+    }
+
+    /// The example of a status in docs/protocol.md is one of this version.
+    #[test]
+    fn the_documented_status_is_one_of_this_version() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/protocol.md");
+        let text = std::fs::read_to_string(path).expect("docs/protocol.md");
+        let (_, section) = text.split_once("\n### StatusInfo\n").expect("section");
+        let (_, example) = section.split_once("```json\n").expect("example");
+        let (example, _) = example.split_once("```").expect("end of the example");
+        let shown: serde_json::Value = serde_json::from_str(example).expect("JSON");
+        let Response::Status(info) = serde_json::from_value(shown.clone()).expect("a status")
+        else {
+            panic!("not a status")
+        };
+        assert_eq!(info.protocol_version, PROTOCOL_VERSION);
+        // A flag can only turn these two off.
+        let settings = info.settings.as_ref().expect("settings");
+        for lock in [&settings.lock_on_suspend, &settings.lock_on_screen_lock] {
+            assert!(!lock.value || lock.source != crate::settings::Source::Flag);
+        }
+        // No field that this version does not have, either.
+        let read = serde_json::to_value(Response::Status(info)).expect("json");
+        assert_eq!(read, shown);
+    }
+
+    /// `remember_secs` ("Allow for N", removed in version 12) is refused, not
+    /// ignored: the requester would believe that it took effect.
+    #[test]
+    fn configure_refuses_the_removed_remember_secs() {
+        let configure = |settings: serde_json::Value| {
+            serde_json::from_value::<Request>(serde_json::json!({
+                "type": "configure", "settings": settings
+            }))
+        };
+        assert!(configure(serde_json::json!({"idle_timeout_secs": 60})).is_ok());
+        assert!(
+            configure(serde_json::json!({"idle_timeout_secs": 60, "remember_secs": 0})).is_err()
+        );
     }
 
     #[test]

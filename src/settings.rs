@@ -1,8 +1,7 @@
 //! The agent's settings ([ADR 0007, section 3](https://github.com/Alle4you/rusthorse/blob/main/docs/adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)):
-//! five options the human administers — the idle lock, remembered
-//! approvals, the dialog timeout, and locking on suspend and on screen lock —
-//! their bounds, the file that keeps them (`agent.toml`), and where each
-//! value in effect comes from.
+//! four options the human administers — the idle lock, the dialog timeout, and
+//! locking on suspend and on screen lock —, their bounds, the file that keeps
+//! them (`agent.toml`), and where each value in effect comes from.
 //!
 //! Precedence: the default, then the file, then an explicit flag of
 //! `rusthorse agent`. The agent reads the file when it starts, and rewrites
@@ -24,8 +23,6 @@ use crate::util::{make_dirs, parse_duration, sync_directory, sync_parents};
 /// The longest the vault may stay unlocked without use, when it locks by
 /// itself.
 pub const MAX_IDLE: Duration = Duration::from_secs(24 * 3600);
-/// The longest an approval may be remembered.
-pub const MAX_REMEMBER: Duration = Duration::from_secs(8 * 3600);
 /// The shortest time a dialog waits for an answer.
 pub const MIN_DIALOG: Duration = Duration::from_secs(15);
 /// The longest time a dialog waits for an answer. One dialog ends well
@@ -41,8 +38,6 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub enum Key {
     /// Lock the vault after this much time without use; zero never does.
     IdleTimeout,
-    /// How long "Allow for …" lasts in `run` dialogs; zero does not offer it.
-    Remember,
     /// How long a dialog waits for an answer.
     DialogTimeout,
     /// Lock when the computer is about to sleep.
@@ -53,9 +48,8 @@ pub enum Key {
 
 impl Key {
     /// Every setting, in the order shown.
-    pub const ALL: [Key; 5] = [
+    pub const ALL: [Key; 4] = [
         Key::IdleTimeout,
-        Key::Remember,
         Key::DialogTimeout,
         Key::LockOnSuspend,
         Key::LockOnScreenLock,
@@ -65,7 +59,6 @@ impl Key {
     pub fn name(self) -> &'static str {
         match self {
             Key::IdleTimeout => "idle_timeout",
-            Key::Remember => "remember",
             Key::DialogTimeout => "dialog_timeout",
             Key::LockOnSuspend => "lock_on_suspend",
             Key::LockOnScreenLock => "lock_on_screen_lock",
@@ -76,7 +69,6 @@ impl Key {
     pub fn flag(self) -> &'static str {
         match self {
             Key::IdleTimeout => "--idle-timeout",
-            Key::Remember => "--remember",
             Key::DialogTimeout => "--dialog-timeout",
             Key::LockOnSuspend => "--no-lock-on-suspend",
             Key::LockOnScreenLock => "--no-lock-on-screen-lock",
@@ -87,7 +79,6 @@ impl Key {
     pub fn label(self) -> &'static str {
         match self {
             Key::IdleTimeout => "Lock after inactivity",
-            Key::Remember => "Remembered approvals",
             Key::DialogTimeout => "Dialog timeout",
             Key::LockOnSuspend => "Lock on suspend",
             Key::LockOnScreenLock => "Lock on screen lock",
@@ -98,7 +89,6 @@ impl Key {
     pub fn allowed(self) -> &'static str {
         match self {
             Key::IdleTimeout => "0 (never), or 1s to 24h",
-            Key::Remember => "0 (off), or 1s to 8h",
             Key::DialogTimeout => "15s to 5m",
             Key::LockOnSuspend | Key::LockOnScreenLock => "true or false",
         }
@@ -106,14 +96,14 @@ impl Key {
 
     /// Whether its value is a duration (else on or off).
     pub fn is_duration(self) -> bool {
-        matches!(self, Key::IdleTimeout | Key::Remember | Key::DialogTimeout)
+        matches!(self, Key::IdleTimeout | Key::DialogTimeout)
     }
 }
 
 /// A setting's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
-    /// For [`Key::IdleTimeout`], [`Key::Remember`], [`Key::DialogTimeout`].
+    /// For [`Key::IdleTimeout`], [`Key::DialogTimeout`].
     Duration(Duration),
     /// For [`Key::LockOnSuspend`], [`Key::LockOnScreenLock`].
     Switch(bool),
@@ -175,9 +165,6 @@ pub fn check(key: Key, value: Value) -> Result<(), String> {
         (Key::IdleTimeout, Value::Duration(d)) => {
             d.is_zero() || (d >= Duration::from_secs(1) && d <= MAX_IDLE)
         }
-        (Key::Remember, Value::Duration(d)) => {
-            d.is_zero() || (d >= Duration::from_secs(1) && d <= MAX_REMEMBER)
-        }
         (Key::DialogTimeout, Value::Duration(d)) => d >= MIN_DIALOG && d <= MAX_DIALOG,
         (Key::LockOnSuspend | Key::LockOnScreenLock, Value::Switch(_)) => true,
         _ => false,
@@ -195,9 +182,8 @@ pub fn check(key: Key, value: Value) -> Result<(), String> {
 }
 
 /// What the dialog says when changing `key` from `old` to `new` protects
-/// less, or `None` when it does not: remembering turned on or longer, the
-/// idle lock longer or off, a lock on suspend or screen lock turned off, a
-/// longer dialog timeout.
+/// less, or `None` when it does not: the idle lock longer or off, a lock on
+/// suspend or screen lock turned off, a longer dialog timeout.
 pub fn weakens(key: Key, old: Value, new: Value) -> Option<&'static str> {
     use Value::{Duration as D, Switch as S};
     match (key, old, new) {
@@ -207,11 +193,6 @@ pub fn weakens(key: Key, old: Value, new: Value) -> Option<&'static str> {
         (Key::IdleTimeout, D(o), D(n)) if !o.is_zero() && n > o => {
             Some("The vault will stay unlocked longer without use.")
         }
-        (Key::Remember, D(o), D(n)) if o.is_zero() && !n.is_zero() => Some(
-            "Run dialogs will offer “Allow for …”, which lets identical requests run without \
-             asking for that long.",
-        ),
-        (Key::Remember, D(o), D(n)) if n > o => Some("Approvals you remember will last longer."),
         (Key::DialogTimeout, D(o), D(n)) if n > o => {
             Some("Dialogs will wait longer for an answer.")
         }
@@ -225,13 +206,11 @@ pub fn weakens(key: Key, old: Value, new: Value) -> Option<&'static str> {
     }
 }
 
-/// The five settings in effect.
+/// The four settings in effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// See [`Key::IdleTimeout`].
     pub idle_timeout: Duration,
-    /// See [`Key::Remember`].
-    pub remember: Duration,
     /// See [`Key::DialogTimeout`].
     pub dialog_timeout: Duration,
     /// See [`Key::LockOnSuspend`].
@@ -241,12 +220,11 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// The defaults: lock after 15 minutes without use, remember nothing,
-    /// dialogs wait 2 minutes, lock on suspend and on screen lock.
+    /// The defaults: lock after 15 minutes without use, dialogs wait 2
+    /// minutes, lock on suspend and on screen lock.
     fn default() -> Self {
         Settings {
             idle_timeout: Duration::from_secs(15 * 60),
-            remember: Duration::ZERO,
             dialog_timeout: Duration::from_secs(2 * 60),
             lock_on_suspend: true,
             lock_on_screen_lock: true,
@@ -259,7 +237,6 @@ impl Settings {
     pub fn get(&self, key: Key) -> Value {
         match key {
             Key::IdleTimeout => Value::Duration(self.idle_timeout),
-            Key::Remember => Value::Duration(self.remember),
             Key::DialogTimeout => Value::Duration(self.dialog_timeout),
             Key::LockOnSuspend => Value::Switch(self.lock_on_suspend),
             Key::LockOnScreenLock => Value::Switch(self.lock_on_screen_lock),
@@ -271,7 +248,6 @@ impl Settings {
         for (key, value) in layer.iter() {
             match (key, value) {
                 (Key::IdleTimeout, Value::Duration(d)) => self.idle_timeout = d,
-                (Key::Remember, Value::Duration(d)) => self.remember = d,
                 (Key::DialogTimeout, Value::Duration(d)) => self.dialog_timeout = d,
                 (Key::LockOnSuspend, Value::Switch(on)) => self.lock_on_suspend = on,
                 (Key::LockOnScreenLock, Value::Switch(on)) => self.lock_on_screen_lock = on,
@@ -619,16 +595,32 @@ pub fn parse(text: &str) -> Result<Layer, String> {
     #[serde(deny_unknown_fields)]
     struct Raw {
         idle_timeout: Option<String>,
-        remember: Option<String>,
+        /// A setting of earlier versions, which the agent wrote to its file
+        /// itself: accepted, whatever it holds, and ignored, so that such a
+        /// file does not stop the agent. The next save leaves it out.
+        #[serde(rename = "remember")]
+        _remember: Option<serde::de::IgnoredAny>,
         dialog_timeout: Option<String>,
         lock_on_suspend: Option<bool>,
         lock_on_screen_lock: Option<bool>,
     }
-    let raw: Raw = toml::from_str(text).map_err(|e| e.message().to_string())?;
+    let raw: Raw = toml::from_str(text).map_err(|e| {
+        // Among the keys expected in place of an unknown one, not the one
+        // that is only ignored.
+        let message = e.message();
+        match message.rsplit_once(", expected one of ") {
+            Some((what, keys)) => {
+                format!(
+                    "{what}, expected one of {}",
+                    keys.replace("`remember`, ", "")
+                )
+            }
+            None => message.to_string(),
+        }
+    })?;
     let mut layer = Layer::default();
     for (key, text) in [
         (Key::IdleTimeout, raw.idle_timeout),
-        (Key::Remember, raw.remember),
         (Key::DialogTimeout, raw.dialog_timeout),
     ] {
         if let Some(text) = text {
@@ -793,11 +785,6 @@ mod tests {
                 vec![secs(24 * 3600 + 1), Value::Switch(true)],
             ),
             (
-                Key::Remember,
-                vec![secs(0), secs(1), secs(8 * 3600)],
-                vec![secs(8 * 3600 + 1), Value::Switch(false)],
-            ),
-            (
                 Key::DialogTimeout,
                 vec![secs(15), secs(120), secs(300)],
                 vec![secs(0), secs(14), secs(301), Value::Switch(true)],
@@ -832,7 +819,6 @@ mod tests {
             )
             .is_err()
         );
-        assert!(check(Key::Remember, Value::Duration(Duration::from_millis(1))).is_err());
     }
 
     #[test]
@@ -843,11 +829,6 @@ mod tests {
         assert!(warned(Key::IdleTimeout, secs(900), secs(901)));
         assert!(!warned(Key::IdleTimeout, secs(900), secs(60)));
         assert!(!warned(Key::IdleTimeout, secs(0), secs(60)));
-        // Remembering: on, or longer.
-        assert!(warned(Key::Remember, secs(0), secs(60)));
-        assert!(warned(Key::Remember, secs(60), secs(3600)));
-        assert!(!warned(Key::Remember, secs(3600), secs(60)));
-        assert!(!warned(Key::Remember, secs(60), secs(0)));
         // Dialogs: longer.
         assert!(warned(Key::DialogTimeout, secs(120), secs(300)));
         assert!(!warned(Key::DialogTimeout, secs(120), secs(30)));
@@ -876,10 +857,9 @@ mod tests {
             assert_eq!(parse_duration(text), Ok(d));
         }
         assert_eq!(secs(0).describe(Key::IdleTimeout), "never");
-        assert_eq!(secs(0).describe(Key::Remember), "off");
-        assert_eq!(secs(5400).describe(Key::Remember), "1h30m");
+        assert_eq!(secs(5400).describe(Key::IdleTimeout), "1h30m");
         // Never rounded: what is approved is what is shown.
-        assert_eq!(secs(3659).describe(Key::Remember), "1h59s");
+        assert_eq!(secs(3659).describe(Key::IdleTimeout), "1h59s");
         assert_eq!(secs(3661).describe(Key::IdleTimeout), "1h1m1s");
         assert_eq!(secs(86399).describe(Key::IdleTimeout), "23h59m59s");
         assert_eq!(exact_duration(Duration::ZERO), "0s");
@@ -890,17 +870,18 @@ mod tests {
     #[test]
     fn the_file_is_read_and_written_back_alike() {
         let layer = parse(
-            "# a comment\nidle_timeout = \"5m\"\nremember = \"0\"\n\nlock_on_suspend = false\n",
+            "# a comment\nidle_timeout = \"5m\"\ndialog_timeout = \"1m\"\n\nlock_on_suspend = false\n",
         )
         .expect("parse");
         assert_eq!(layer.get(Key::IdleTimeout), Some(secs(300)));
-        assert_eq!(layer.get(Key::Remember), Some(secs(0)));
-        assert_eq!(layer.get(Key::DialogTimeout), None);
+        assert_eq!(layer.get(Key::DialogTimeout), Some(secs(60)));
         assert_eq!(layer.get(Key::LockOnSuspend), Some(Value::Switch(false)));
         assert_eq!(layer.get(Key::LockOnScreenLock), None);
         let text = render(&layer);
         assert!(
-            text.ends_with("idle_timeout = \"5m\"\nremember = \"0\"\nlock_on_suspend = false\n"),
+            text.ends_with(
+                "idle_timeout = \"5m\"\ndialog_timeout = \"1m\"\nlock_on_suspend = false\n"
+            ),
             "{text}"
         );
         assert_eq!(parse(&text), Ok(layer));
@@ -908,11 +889,43 @@ mod tests {
         assert_eq!(parse(&render(&Layer::default())), Ok(Layer::default()));
     }
 
+    /// Earlier versions wrote `remember` ("Allow for N", removed) to the
+    /// file: whatever it holds, it neither stops the agent nor is kept.
+    #[test]
+    fn the_removed_setting_remember_is_ignored_and_not_written_again() {
+        for old in ["\"1h\"", "\"0\"", "\"9h\"", "3600", "9223372036854775808"] {
+            let layer = parse(&format!("idle_timeout = \"5m\"\nremember = {old}\n")).expect(old);
+            assert_eq!(
+                layer.iter().collect::<Vec<_>>(),
+                [(Key::IdleTimeout, secs(300))]
+            );
+            assert!(!render(&layer).contains("remember"));
+        }
+        assert_eq!(parse("remember = \"1h\"\n"), Ok(Layer::default()));
+        // Nor is it offered when another key is not known.
+        let why = parse("remember = \"1h\"\nremember_secs = 42\n").expect_err("unknown");
+        assert!(
+            why.contains("remember_secs") && why.contains("idle_timeout"),
+            "{why}"
+        );
+        assert!(!why.contains("`remember`"), "{why}");
+        // The unknown key itself is named as it was written.
+        let why = parse("'`remember`, idle_timeout' = '1m'\n").expect_err("unknown");
+        assert!(why.contains("`remember`, idle_timeout"), "{why}");
+        // A date is neither a duration nor a switch.
+        for key in ["dialog_timeout", "lock_on_suspend"] {
+            let why = parse(&format!("{key} = 1979-05-27\n")).expect_err("a date");
+            assert!(
+                why.contains("invalid type") && !why.contains("string \""),
+                "{why}"
+            );
+        }
+    }
+
     #[test]
     fn a_wrong_file_is_refused_saying_why() {
         for (text, says) in [
             ("idle_timeout = \"30h\"", "idle_timeout cannot be 30h"),
-            ("remember = \"9h\"", "remember cannot be 9h"),
             ("dialog_timeout = \"10s\"", "dialog_timeout cannot be 10s"),
             ("dialog_timeout = \"2 minutes\"", "dialog_timeout: "),
             ("idle_timeout = 900", "invalid type"),
@@ -934,9 +947,9 @@ mod tests {
     fn the_effective_settings_come_from_the_flags_then_the_file_then_the_defaults() {
         let mut file = Layer::default();
         file.set(Key::IdleTimeout, secs(300)).expect("set");
-        file.set(Key::Remember, secs(3600)).expect("set");
+        file.set(Key::DialogTimeout, secs(300)).expect("set");
         let mut flags = Layer::default();
-        flags.set(Key::Remember, secs(0)).expect("set");
+        flags.set(Key::DialogTimeout, secs(60)).expect("set");
         flags
             .set(Key::LockOnSuspend, Value::Switch(false))
             .expect("set");
@@ -949,8 +962,7 @@ mod tests {
             sources.effective(),
             Settings {
                 idle_timeout: Duration::from_secs(300),
-                remember: Duration::ZERO,
-                dialog_timeout: Duration::from_secs(120),
+                dialog_timeout: Duration::from_secs(60),
                 lock_on_suspend: false,
                 lock_on_screen_lock: true,
             }
@@ -958,13 +970,7 @@ mod tests {
         let from: Vec<Source> = Key::ALL.iter().map(|k| sources.source(*k)).collect();
         assert_eq!(
             from,
-            [
-                Source::File,
-                Source::Flag,
-                Source::Default,
-                Source::Flag,
-                Source::Default
-            ]
+            [Source::File, Source::Flag, Source::Flag, Source::Default]
         );
         for key in Key::ALL {
             assert_eq!(
@@ -981,10 +987,10 @@ mod tests {
         let path = dir.path().join("agent.toml");
         // Missing: the defaults.
         assert_eq!(load(&path), Ok(Layer::default()));
-        std::fs::write(&path, "remember = \"1h\"\n").expect("write");
+        std::fs::write(&path, "idle_timeout = \"1h\"\n").expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert_eq!(
-            load(&path).expect("load").get(Key::Remember),
+            load(&path).expect("load").get(Key::IdleTimeout),
             Some(secs(3600))
         );
         // Writable by its group — even the user's primary group, which
@@ -1006,10 +1012,10 @@ mod tests {
                 .expect_err("too large")
                 .contains("larger than 64 KiB")
         );
-        std::fs::write(&path, "remember = \"9h\"\n").expect("write");
+        std::fs::write(&path, "idle_timeout = \"30h\"\n").expect("write");
         let why = load(&path).expect_err("out of bounds");
         assert!(
-            why.contains(&path.display().to_string()) && why.contains("remember"),
+            why.contains(&path.display().to_string()) && why.contains("idle_timeout"),
             "{why}"
         );
         // Not a regular file: a directory, a FIFO (without waiting for a

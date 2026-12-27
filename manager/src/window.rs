@@ -174,21 +174,19 @@ struct SettingsRows {
     note: gtk::Label,
     file: gtk::Label,
     idle: adw::ComboRow,
-    remember: adw::ComboRow,
     dialog: adw::ComboRow,
     suspend: adw::SwitchRow,
     screen: adw::SwitchRow,
     apply: gtk::Button,
     revert: gtk::Button,
     /// The seconds each duration row offers, in its order.
-    choices: RefCell<[Vec<u64>; 3]>,
+    choices: RefCell<[Vec<u64>; 2]>,
 }
 
 impl SettingsRows {
-    fn durations(&self) -> [(&adw::ComboRow, Key); 3] {
+    fn durations(&self) -> [(&adw::ComboRow, Key); 2] {
         [
             (&self.idle, Key::IdleTimeout),
-            (&self.remember, Key::Remember),
             (&self.dialog, Key::DialogTimeout),
         ]
     }
@@ -199,8 +197,7 @@ impl SettingsRows {
         let secs = |i: usize, row: &adw::ComboRow| choices[i].get(row.selected() as usize).copied();
         Some(Chosen {
             idle_timeout_secs: secs(0, &self.idle)?,
-            remember_secs: secs(1, &self.remember)?,
-            dialog_timeout_secs: secs(2, &self.dialog)?,
+            dialog_timeout_secs: secs(1, &self.dialog)?,
             lock_on_suspend: self.suspend.is_active(),
             lock_on_screen_lock: self.screen.is_active(),
         })
@@ -654,16 +651,6 @@ impl Manager {
                 page(&grants_page).upcast(),
             ),
             (
-                "approvals",
-                "Remembered approvals",
-                "emblem-ok-symbolic",
-                Self::notice_page(
-                    "emblem-ok-symbolic",
-                    "Remembered approvals",
-                    "Remembered approvals are not listed or revoked one by one. The Status page shows how many there are; Lock now forgets all of them (commands already running are not stopped).",
-                ),
-            ),
-            (
                 "history",
                 "History",
                 "document-open-recent-symbolic",
@@ -739,7 +726,7 @@ impl Manager {
         let policy = group(
             "Agent settings",
             Some(
-                "The agent applies a change at once, after you approve it in its own dialog, saves it in its settings file, and forgets remembered approvals. Settings are changed only while the vault is unlocked. Any program of yours can also edit that file and restart the agent: the dialog guards changes made here, not the file. Closing this app does not lock the vault.",
+                "The agent applies a change at once, after you approve it in its own dialog, and saves it in its settings file. Settings are changed only while the vault is unlocked. Any program of yours can also edit that file and restart the agent: the dialog guards changes made here, not the file. Closing this app does not lock the vault.",
             ),
         );
         let settings_note = styled("", &["dim-label"]);
@@ -768,13 +755,12 @@ impl Manager {
             note: settings_note,
             file: settings_file,
             idle: combo(Key::IdleTimeout.label(), "setting-idle"),
-            remember: combo(Key::Remember.label(), "setting-remember"),
             dialog: combo(Key::DialogTimeout.label(), "setting-dialog"),
             suspend: switch(Key::LockOnSuspend.label(), "setting-suspend"),
             screen: switch(Key::LockOnScreenLock.label(), "setting-screen"),
             apply: button("Apply…", None),
             revert: button("Revert", None),
-            choices: RefCell::new([vec![], vec![], vec![]]),
+            choices: RefCell::new([vec![], vec![]]),
         };
         for (row, _) in settings_rows.durations() {
             policy.add(row);
@@ -1164,17 +1150,6 @@ impl Manager {
             editor.close();
         }
         self.clear_entries();
-    }
-
-    fn notice_page(icon: &str, title: &str, text: &str) -> gtk::Widget {
-        // StatusPage descriptions are markup: these texts are fixed and
-        // contain no markup characters.
-        adw::StatusPage::builder()
-            .icon_name(icon)
-            .title(title)
-            .description(text)
-            .build()
-            .upcast()
     }
 
     fn about_page(icon_bytes: &glib::Bytes) -> gtk::Widget {
@@ -1600,11 +1575,7 @@ impl Manager {
         for (i, ((row, key), setting)) in rows
             .durations()
             .into_iter()
-            .zip([
-                &info.idle_timeout_secs,
-                &info.remember_secs,
-                &info.dialog_timeout_secs,
-            ])
+            .zip([&info.idle_timeout_secs, &info.dialog_timeout_secs])
             .enumerate()
         {
             let offered = model::duration_choices(key, setting.value);
@@ -2311,10 +2282,6 @@ impl Manager {
                     "No — create it with Create vault…, or rusthorse init"
                 }
                 .to_string(),
-            ),
-            (
-                "Remembered approvals",
-                info.remembered_approvals.to_string(),
             ),
             (
                 "Dialogs shown with",

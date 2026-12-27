@@ -60,7 +60,7 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   destination and the variables for you to fill in. Edit and import notes
   explain grant revocation.
 - **Agent settings** ([ADR 0007](docs/adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)):
-  the idle timeout, remembered approvals, the dialog timeout and locking on
+  the idle timeout, the dialog timeout and locking on
   suspend and on screen lock can be kept in `~/.config/rusthorse/agent.toml`
   (`--config` or `RUSTHORSE_AGENT_CONFIG` name another file), read when the
   agent starts; the flags win over it, and `status` shows each setting and
@@ -68,7 +68,7 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   the new `configure` request: only while the vault is unlocked, after the
   agent shows each old and new value in its own dialog — warning when a
   change protects less — and then the agent saves the file, applies the
-  change at once and forgets remembered approvals. A setting a flag fixes
+  change at once. A setting a flag fixes
   cannot be changed that way. The `toml` crate is now a dependency of
   `rusthorse`, to read the file.
 - **History in the manager** ([ADR 0007](docs/adr/0007-visual-manager.md#4-remembered-approvals-and-history-m2)):
@@ -220,8 +220,7 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   copy; refusal to overwrite changes made by other programs.
 - Agent (`rusthorse agent`) on a private Unix socket with peer-credential
   checks, master password and approval dialogs (zenity), idle auto-lock,
-  remembered approvals keyed on the exact request, and a fail-closed audit
-  log.
+  and a fail-closed audit log.
 - `rusthorse run`: the agent resolves the program, removes `LD_*` variables,
   flags risky ones, starts the approved command as its own child connected to
   the caller's stdio and redacts secret values from its output.
@@ -248,17 +247,35 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   "Why" no longer says that password managers are built only for copying and
   pasting.
 
+### Removed
+
+- **"Allow for N" and remembered approvals**
+  ([ADR 0014](docs/adr/0014-no-remembered-approvals.md)):
+  every `run` is asked, also one identical to the last. The button let only
+  the very same command run again without asking, which seldom spared a
+  dialog. Gone with it: the `--remember` flag (the agent does not start with
+  it: take it out of a service file of yours), the `remember` setting, the
+  count in `status` and the manager's page and row. A `remember` line in
+  `agent.toml` is ignored, and removed at the next change of the settings.
+  The audit log keeps its older records (`allowed_for_…`,
+  `allowed_remembered`).
+
 ### Changed
 
+- **Protocol 12**: no `status.remembered_approvals` and no `remember_secs`.
+  This `rusthorse` and manager refuse an agent of protocol 11 at the version
+  check (`rusthorse status` answers, and now warns that it may leave settings
+  out). Older ones cannot read this agent's status and say so without naming
+  the version ("missing field"): install all programs of the same version.
+  The protocol between the agent and `rusthorse-dialog` is at version 2.
 - **Three planned features of the manager are dropped, by decision.**
   What ADR 0007 planned or the manager announced for a later version will
-  not be built: listing and revoking single remembered approvals (the Status
-  page counts them, and a lock forgets them all), an exclusive hand-off to
+  not be built: listing and revoking single remembered approvals (since
+  removed altogether, above), an exclusive hand-off to
   KeePassXC (editing there stays the manual procedure of the installation
   guide, which now says not to answer an unlock dialog meanwhile) and
   editing notes in the manager (`rusthorse edit --notes` and KeePassXC
-  change them). The manager's page of remembered approvals and its Edit form
-  say so instead of announcing them.
+  change them). The manager's Edit form says so instead of announcing it.
 - **Restoring a backup is done by hand, by decision.** A backup is the
   vault file as it was, encrypted with the master password it had then, so
   restoring it is putting that file in the vault's place. The installation
@@ -274,7 +291,7 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
 - **Protocol 10**: `configure` and `status.settings` (the agent's settings).
   Clients and agents of protocol 9 refuse each other at the version check.
 - **The agent's duration options have bounds**: `--idle-timeout` `0` or 1s
-  to 24h, `--remember` `0` or 1s to 8h, `--dialog-timeout` 15s to 5m. A value
+  to 24h, `--dialog-timeout` 15s to 5m. A value
   outside them, or a settings file the agent cannot accept, stops its start
   instead of being used.
 - **Protocol 9** (protocol 8, with broker profiles, existed only during
@@ -446,8 +463,6 @@ Changes from the adversarial review of 2026-10-31 (details in
   writable descriptor passed as stdin is no longer a way around redaction.
 - Approvals are acted on only if the vault generation, the entries (by UUID)
   and the program's and directory's inodes are unchanged after the dialog.
-- Remembered approvals are off by default (`--remember 0`), and when enabled
-  are bound to the vault generation, entry UUIDs and the full environment.
 - Details too long to show (command line, program, directory over 1000
   characters) are refused instead of truncated; imports are capped at 100
   entries, all listed.
@@ -470,7 +485,6 @@ From the second review (of the code after those fixes):
 - The vault generation is checked under the same lock that reads values; a
   lock during the password prompt cancels the unlock; unlocking is audited
   before it takes effect.
-- The remembered-approval key covers the whole effective environment.
 - Protected titles are hidden; dialogs and the audit log show
   `Group/Title (uuid)`; entries can be addressed by UUID.
 - Descriptors are never leaked, even when the open-file limit truncates a
@@ -489,7 +503,7 @@ From the third review:
   with their group.
 - `SCM_RIGHTS` control buffers are aligned for `cmsghdr` on receive and
   send; `nix::sys::socket::sendmsg` is no longer used.
-- The dialog limit counts the "Allow for" note; the unlock prompt is checked.
+- The dialog limit also covers the unlock prompt.
 
 From the fourth review:
 

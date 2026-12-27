@@ -1,6 +1,6 @@
 # 0005. Remembered approvals are opt-in and bound to the vault generation
 
-- Status: Accepted
+- Status: Superseded by [0014](0014-no-remembered-approvals.md), 2026-12-26
 - Date: 2026-10-31
 
 ## Context

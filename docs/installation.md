@@ -208,7 +208,7 @@ Logs go to the journal: `journalctl --user -u rusthorse-agent`.
 
 ### Changing agent options
 
-The agent's settings — auto-lock, remembered approvals, the dialog timeout,
+The agent's settings — auto-lock, the dialog timeout,
 locking on suspend and on screen lock — are changed in the manager's
 **Settings** page, or in `~/.config/rusthorse/agent.toml` while the agent is
 stopped ([cli.md](cli.md#settings)). An option on the service's command line
@@ -378,7 +378,7 @@ keeps of them. It is the whole KeePass file, so it also carries what a
 KeePass program put there that Rusthorse does not show, such as attachments
 or a recycle bin. The audit log (`~/.local/state/rusthorse/audit.jsonl`), the
 agent's settings (`~/.config/rusthorse/agent.toml`) and what the agent
-keeps in memory, such as remembered approvals and the broker's grants, are
+keeps in memory, such as the broker's grants, are
 not in it. On another computer the agent starts with its own, which is all
 a move needs.
 
@@ -480,8 +480,13 @@ systemctl --user restart rusthorse-agent
 rusthorse doctor
 ```
 
+If you installed the manager, add `rusthorse-manager` to the first command and
+`~/.cargo/bin/rusthorse-manager` to the second, then close and open it again: a manager or a `rusthorse` older than the agent may
+only say that it could not read the agent's answer.
+
 Commands refuse to talk to an agent that speaks another protocol version and
-say how to restart it; `rusthorse doctor` also notices an agent that still
+say how to restart it (`rusthorse status` answers with a warning);
+`rusthorse doctor` also notices an agent that still
 runs the build an upgrade replaced, even when the protocol did not change,
 and a broker of another version than `rusthorse`. Read
 [CHANGELOG.md](../CHANGELOG.md) before upgrading.

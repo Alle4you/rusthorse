@@ -2,6 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-11-01
+- Amended: 2026-12-26 — "Allow for N", its note and its answer `allow_for`
+  were removed ([ADR 0014](0014-no-remembered-approvals.md)): an approval has
+  two buttons, **Deny** and **Allow once**.
 
 ## Context
 

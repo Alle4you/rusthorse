@@ -274,7 +274,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     fn status() -> Response {
-        serde_json::from_value(serde_json::json!({"type":"status","protocol_version":protocol::PROTOCOL_VERSION,"agent_version":"test","vault":"/fake","vault_exists":true,"locked":false,"idle_timeout_secs":0,"remembered_approvals":0})).expect("status")
+        serde_json::from_value(serde_json::json!({"type":"status","protocol_version":protocol::PROTOCOL_VERSION,"agent_version":"test","vault":"/fake","vault_exists":true,"locked":false,"idle_timeout_secs":0})).expect("status")
     }
 
     #[test]
