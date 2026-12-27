@@ -155,20 +155,20 @@ still holds the grant, including after revocation.
 |---|---|---|---|
 | P1 | A requester never receives a secret value, notes or a protected field without an approval for that specific request. | Only `reveal` returns a value, after an approval of its own. `list`/`show` return metadata only, and withhold any field the KDBX file marks as protected — including a protected title, which is shown as `[protected title]` and matched only by UUID — reporting only the field's name. | A1, A2 |
 | P2 | The approved command line, program, directory and environment are the ones used. | The agent resolves the program to a canonical path, fixes arguments, directory and environment, shows the command line, the program and the directory — and of the environment only the variables on its lists (L4) —, checks the program's and directory's identity (device and inode) again after you answer, and spawns the command itself ([ADR 0002](adr/0002-agent-mediated-execution.md)). A custom client cannot substitute another command. A swap between that check and the start of the program (an instant; for a run with `--broker`, the time its brokers take to start), and changes to file *contents*, are not prevented (L4). | A1, A2 |
-| P3 | An approval is acted on only if the vault did not change while you decided. | A vault *generation* counter is bumped on unlock, lock, every saved change and every approved change of the agent's settings (P15). The generation is checked under the same lock that reads the values, so an edit, lock or reload while the dialog was open cancels the request. For ordinary `run`, reading the values *consumes* the approval: a `lock` after that point does not stop the command. A `lock` while the master password is being typed cancels the unlock. For `broker_run_v2`, the same state lock also registers grants as `starting`; any lock ends starting grants, and all grants must still be starting before the command starts. Automatic locks can preserve already active grants when the run says so (L22). | A1, A2 |
+| P3 | An approval is acted on only if the vault did not change while you decided. | A vault *generation* counter is bumped on unlock, lock, every saved change and every approved change of the agent's settings (P15). The generation is checked under the same lock that reads the values, so an edit, lock or reload while the dialog was open cancels the request. `restore` does not use the generation: if the vault was unlocked when it began, any lock before the current master password has been checked stops it, a later one does not, and right before the replacement it checks that the file at the vault's path is still the one it examined (the check and the rename are not one step: L15). For ordinary `run`, reading the values *consumes* the approval: a `lock` after that point does not stop the command. A `lock` while the master password is being typed cancels the unlock. For `broker_run_v2`, the same state lock also registers grants as `starting`; any lock ends starting grants, and all grants must still be starting before the command starts. Automatic locks can preserve already active grants when the run says so (L22). | A1, A2 |
 | P4 | Secrets used by `run` are not placed in a process the requester can inspect with a debugger. | The command is a child of the agent, not of the requester; Yama blocks `ptrace` from outside its ancestry. See L3 for `/proc/<pid>/environ`. | A1, A2 (partially) |
 | P5 | Secret values printed by an approved command do not reach the requester verbatim. | With redaction (the default), the command's stdout and stderr are pipes owned by the agent; the filtered output travels to the requester as data frames over the socket, and the requester writes it itself. The command's stdin is `/dev/null`, or an agent-owned pipe fed from the requester's data frames with `run --stdin`. The requester's own descriptors never reach the command or the agent, so there is no unfiltered way back. Exact-match only (L5). Broker tokens are filtered from command output too. Independently, the broker redacts literal copies of its credential from response bodies and drops relayed response headers whose name or value carries it or a token. With `--no-redact`, the command instead gets the requester's input/output descriptors directly and its output is unfiltered; HTTP response redaction stays on. | A1 |
-| P6 | The master password never passes through a requester, nor does a new secret value, unless the requester itself supplies it. | The agent asks for them in its own dialogs; the protocol has no field for the master password. Imports from GNOME Keyring and `.env` files are read by the agent (`import_from`, [ADR 0012](adr/0012-import-read-by-the-agent.md)): the requester names items and entry names, and the dialog names the source; only the older `import` request carries values from a client, and its dialog says so, as do those of `add --stdin` and `edit --stdin`, whose value the requester supplies and already knows. zenity's answer comes back over a socket pair, which other processes cannot open through `/proc/<pid>/fd` (a pipe could be). A *new* vault's password is asked by the agent too (`create_vault`, sent by `rusthorse init` and the manager's Create vault…, [ADR 0011](adr/0011-first-start-from-the-manager.md)); the one exception is `rusthorse init` when no agent serves that vault, which reads it in the CLI (terminal or dialog). | A1, A2 (not on X11, L2) |
+| P6 | The master password never passes through a requester, nor does a new secret value, unless the requester itself supplies it. | The agent asks for them in its own dialogs; the protocol has no field for the master password. Imports from GNOME Keyring and `.env` files are read by the agent (`import_from`, [ADR 0012](adr/0012-import-read-by-the-agent.md)): the requester names items and entry names, and the dialog names the source; only the older `import` request carries values from a client, and its dialog says so, as do those of `add --stdin` and `edit --stdin`, whose value the requester supplies and already knows. zenity's answer comes back over a socket pair, which other processes cannot open through `/proc/<pid>/fd` (a pipe could be). A *new* vault's password is asked by the agent too (`create_vault`, sent by `rusthorse init` and the manager's Create vault…, [ADR 0011](adr/0011-first-start-from-the-manager.md)), and so are the current master password and a backup's for a `restore`, whose request holds only the backup's path; the one exception is `rusthorse init` when no agent serves that vault, which reads it in the CLI (terminal or dialog). | A1, A2 (not on X11, L2) |
 | P7 | Dialogs are not answered by the requester and say what they mean. | Separate processes on the desktop, not in the terminal: `rusthorse-dialog` ([ADR 0006](adr/0006-own-dialog-program.md)) or, when it is not installed, zenity — started from an absolute path with a minimal environment and `/` as working directory, answering through a socket pair; `rusthorse-dialog` also gets its request through that socket (framed, versioned, with an identifier the answer must repeat), runs under a deadline after which it is killed, reads no per-user GTK configuration, shows plain text only, and keeps **Allow** disabled until the end of a request that does not fit has been in view; requester-controlled text is escaped (only ordinary characters are drawn as themselves, every other one as a `\u{…}` escape; markup characters for zenity's question dialog, backslashes and underscores for its entry dialog); entries are identified by full path and the start of their UUID in the dialogs of `run`, `reveal`, `edit` and `remove`, so two entries with the same title in different groups do not look alike (unless a file written by another program gave them UUIDs that start alike, L9), while those of `add` and of an import show the name the requester gave, without group or UUID; requests whose dialog text would exceed 4000 characters (or 1000 for the command line, program path or directory of a `run`, and for each detail of a run with `--broker`) are refused, never truncated, and with zenity also those too tall to read at once (estimated for an 11-point font); default button **Deny**; unanswered dialogs are denied; only exact, expected answers count as approval. | A1, A2 (not on X11 or through accessibility, L2) |
 | P8 | Only your user can talk to the agent. | Socket in a `0700` directory, mode `0600`, `SO_PEERCRED` uid check. The broker's separate loopback HTTP listener requires its grant's token in a header value it forwards: every token-shaped string there (`rh_` and 64 hexadecimal digits, in any case) must be that token byte for byte, compared in constant time, and one anywhere else in the request's head is refused, the token itself included; it validates Host and refuses Origin. TCP has no Unix peer credentials (L21). | A4 |
-| P9 | The decrypted vault is not held longer than needed. | Auto-lock after a time without an *approved* use — 15 minutes by default; the `idle_timeout` setting changes it, up to 24 hours, and `0` turns it off (P15) — which `status`, `list`, `show` and denied requests do not postpone; `rusthorse lock`; lock on any save failure; lock when the computer is about to sleep and when the screen locks, unless those two settings are switched off, and within the limits of L20. Broker requests do not postpone the idle lock. A FIFO that a program puts in place of the vault file or of a directory that a save, a backup or a save of the settings syncs is not waited on (the step that would open it fails, or, once a backup has checked the vault file, goes on with that file), so it does not make the agent wait with its state held, which would hold off these locks (L12). The decrypted vault is dropped at lock, but a grant whose run says `continue` keeps its credential in its broker through automatic locks (L22). | A1, A2, A6 (window) |
+| P9 | The decrypted vault is not held longer than needed. | Auto-lock after a time without an *approved* use — 15 minutes by default; the `idle_timeout` setting changes it, up to 24 hours, and `0` turns it off (P15) — which `status`, `list`, `show` and denied requests do not postpone; `rusthorse lock`; lock on any save failure; lock when the computer is about to sleep and when the screen locks, unless those two settings are switched off, and within the limits of L20. Broker requests do not postpone the idle lock. A FIFO that a program puts in place of the vault file or of a directory that a save, a restore, a backup or a save of the settings syncs is not waited on (the step that would open it fails, or, once a backup has checked the vault file, goes on with that file), so it does not make the agent wait with its state held, which would hold off these locks (L12). The decrypted vault is dropped at lock, but a grant whose run says `continue` keeps its credential in its broker through automatic locks (L22). | A1, A2, A6 (window) |
 | P10 | The agent's memory is not readable by other same-user processes and is not dumped. | `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0` on the agent. Dialogs and approved commands inherit `RLIMIT_CORE=0`, but `execve` makes them dumpable again, and with a piped `core_pattern` (systemd-coredump) whether a crash is stored is up to that handler. Each broker applies the same hardening before reading Install. Zeroizing buffers do not erase every library or allocator copy (L7). | A1, A2 |
 | P11 | The vault is confidential at rest. | KDBX4: AES-256, Argon2id (64 MiB, 20 passes for new vaults); files `0600`, directories `0700`. | A4, A5 |
 | P12 | Every decision leaves a record. | JSON Lines audit log, each record synced to disk when it is written (the file's data, `fdatasync`), after the names that lead to it: at every record the agent opens the log file without waiting and writes to it only if it is a regular file, and opens the directory that holds it as a directory only (a FIFO or other file put in place of either fails the record at once, nothing written, instead of making the agent wait for a reader or a writer with the log held), checks through it that it holds the file the record goes into, by the name the log's path leads to, and only then syncs it; it also syncs the parent of each directory it makes for the log, at every record until that sync succeeds (an agent process started later does not know of a directory that an earlier one made and could not sync). If one of these syncs or the check fails, the record fails and is not written; if writing the record or `fdatasync` fails, the record fails too, but part or all of it may be in the file: the record of an action that was refused. A rename, replacement or removal by another program that still stands at the check fails the record; one undone before the check goes unnoticed, and the sync that follows covers the name put back. A program that renames, replaces or removes the log after that check takes the record with the file (out of the log, if it removes or replaces it), and the names it gives are its own to sync. The names of directories the agent did not make are taken as durable and as not changing, and so, for a log reached through a symbolic link (the directory synced is then that of the file the link leads to), are the link and the directories on the way to it. Unlocking and approval-gated actions fail closed: if the record cannot be written, the vault stays locked or the action does not happen. Broker admission also requires a durable record before forwarding, and grant creation before command start. Completion and grant-end records are best effort; a failed request-completion record revokes the grant. Revocation contains the broker before waiting for audit, and abrupt process death can leave missing end records (L23). | A1 (detection; L13) |
 | P13 | The agent stays available under request floods. | The whole request must arrive within 10 s of connecting (a deadline, not a per-read timeout); at most 64 connections and 8 requests waiting for a dialog at once; frames ≤ 4 MiB; imports ≤ 100 entries; vault files ≤ 128 MiB. | A1, A2 (availability) |
 | P14 | Approved changes are all-or-nothing and match the disk. | Every change runs as a transaction that is rolled back if any part fails (for example one invalid entry in an import); if saving fails, the vault is locked so memory never holds unsaved changes. A save that fails after the file was replaced (syncing the directory) is reported as an unknown outcome, never as "not saved". Creating a vault syncs, before writing it, the directory that holds each directory it makes for it, and fails, writing nothing, if a sync fails; a later attempt does not know of a directory an earlier one made and could not sync, and the names of directories it did not make are taken as durable. | Accidents |
 | P15 | The agent's settings change only as the human decided, short of an edit of their file. | Four settings — the idle lock, the dialog timeout, locking on suspend and on screen lock — come from defaults, then the settings file (`agent.toml`), then the flags of `rusthorse agent`, within fixed bounds. While the agent runs only `configure` changes them, sent by the manager's Settings page: the vault must be unlocked (the master password is asked first when it is not); the agent's dialog shows each old and new value, warns of each change that protects less; the approval is recorded before the file is written; one change at a time; a setting a flag fixes and a value out of bounds are refused; a lock or another change while the dialog was open cancels it; an approved change applies at once. The file is replaced whole (old settings or new, never part), and a failure after the replacement is reported as an unknown outcome; the directories made for it have their names synced first, as for a new vault (P14). The agent does not start with a settings file that is not a regular file of the user's, that its group or others can write, or that is reached through a directory or a link that would let someone other than the user and root remove or replace it (one of theirs, or one that its group or others can write to and that is not sticky), and it saves only where nobody else can remove or replace the file; a missing file means the defaults. None of this guards the file against a program running as the user, which can edit it and restart the agent (L1). | A1; A4 (the file); not A2 or A3 (L1, L2) |
-| P16 | A request is not carried out for a requester that has gone. | From the moment a request is read, the agent watches its connection for a close by the requester — also a shutdown both ways, as the manager cancels — and, for a `run` or `broker_run_v2`, a half-close, which cancels a run; it polls the connection, never reads it. A dialog open for the request is taken down, its program killed as at the dialog's deadline, and recorded as `requester_gone`; a dialog the request waits for, or a later one of the same request, is not shown. After the dialogs, the last check of the requester before an effect comes after every wait the agent makes on the way to it for a dialog's turn, for the lock of its state (which a save or a backup holds for a while), for an audit record, for brokers to end or to start, and for a read from outside (the keyring, a file). The registry of grants has a lock of its own, held only for short work in memory (on the grants and their counters, reading the clocks, writing a new broker's install without waiting); a wait for it is not followed by a check (L26). What remains unguarded is a departure during the effect (L26). The effects so checked: the vault file or the settings file written, a backup written, a value read for the answer, a run's values read, each grant's `created` record and then its brokers started, a command started (with grants, once they are ready, ending them first), the vault an unlock opened put in use (it stays locked), a vault created and then put in use, an import's values read, a `.env` file or the keyring read, a keyring listing kept for the program that asked. A `backup`, which has no dialog of its own, is checked the same way. It then records `aborted`, does nothing more, and sends no answer, even when it cannot record that. An unlock, a password change and the creation of a vault write their `unlocked`, `changed` or `created` record before they act, and are checked right before that record and again right before they act: only a requester that leaves between those two checks leaves that record, followed by `aborted` (the vault stays locked, the password unchanged, no vault created). Between them the record waits for the audit log and is written, and, for an unlock and a password change, the agent then waits for the lock of its state, under which the second check is made. So does a grant, followed by `ended`, whose requester leaves between the check before its `created` record and the next check: the record, then a wait for the registry's lock to note it, and, after the last grant's record, the tokens drawn and the installs prepared (the registry's lock again). Grants created for a run whose requester leaves while their brokers start are recorded `created`, then `ended`. A requester that leaves after the last check, or whose connection another process still holds, is served as before; what a wait for the registry's lock, the human's answer and a missing `aborted` leave behind is in L26. | Accidents (a requester interrupted, timed out or closed); not a control against A1 or A2, which can stay |
+| P16 | A request is not carried out for a requester that has gone. | From the moment a request is read, the agent watches its connection for a close by the requester — also a shutdown both ways, as the manager cancels — and, for a `run` or `broker_run_v2`, a half-close, which cancels a run; it polls the connection, never reads it. A dialog open for the request is taken down, its program killed as at the dialog's deadline, and recorded as `requester_gone`; a dialog the request waits for, or a later one of the same request, is not shown. After the dialogs, the last check of the requester before an effect comes after every wait the agent makes on the way to it for a dialog's turn, for the lock of its state (which a save, a restore or a backup holds for a while), for an audit record, for brokers to end or to start, and for a read from outside (the keyring, a file). The registry of grants has a lock of its own, held only for short work in memory (on the grants and their counters, reading the clocks, writing a new broker's install without waiting); a wait for it is not followed by a check (L26). What remains unguarded is a departure during the effect (L26). The effects so checked: the vault file or the settings file written, a backup written, a value read for the answer, a run's values read, each grant's `created` record and then its brokers started, a command started (with grants, once they are ready, ending them first), the vault an unlock opened put in use (it stays locked), a vault created and then put in use, a restore's backup read and then put in the vault's place, an import's values read, a `.env` file or the keyring read, a keyring listing kept for the program that asked. A `backup`, which has no dialog of its own, is checked the same way. It then records `aborted`, does nothing more, and sends no answer, even when it cannot record that. An unlock, a password change, the creation of a vault and a restore write their `unlocked`, `changed`, `created` or `restored` record before they act, and are checked right before that record and again right before they act: only a requester that leaves between those two checks leaves that record, followed by `aborted` (the vault stays locked, the password unchanged, no vault created, the vault's file not replaced). Between them the record waits for the audit log and is written, and, for an unlock, a password change and a restore, the agent then waits for the lock of its state, under which the second check is made. So does a grant, followed by `ended`, whose requester leaves between the check before its `created` record and the next check: the record, then a wait for the registry's lock to note it, and, after the last grant's record, the tokens drawn and the installs prepared (the registry's lock again). Grants created for a run whose requester leaves while their brokers start are recorded `created`, then `ended`. A requester that leaves after the last check, or whose connection another process still holds, is served as before; what a wait for the registry's lock, the human's answer and a missing `aborted` leave behind is in L26. | Accidents (a requester interrupted, timed out or closed); not a control against A1 or A2, which can stay |
 
 Broker-specific bounds are in [ADR 0013](adr/0013-credential-broker.md): 16
 entries in the grant registry per agent (normally revoked brokers stay listed
@@ -393,6 +393,21 @@ requester chain is made of process names any program can choose — the dialog
 labels it "unverified". *Mitigation:* treat unexpected dialogs as a warning
 sign; deny when in doubt.
 
+A `restore` you did not start is such a sign: the requester names the file,
+and may have made it, with a master password it knows. Allow alone does not
+restore it. While the vault is unlocked, its current master password is
+always asked for, whatever is at its path; while it is locked, it is asked
+for when a file that begins as a KeePass file is there; and when the agent
+cannot tell what is there, it refuses. The gap left is for a program that can
+write the vault's directory: any client can lock the vault, and the program
+can then move the file away or damage its beginning, after which a restore
+asks for the approval (which warns when the file is not a vault, not when it
+is missing) and for the backup's password, which you would not know for a
+file you did not make. Such a program can also replace the file without the
+agent. The next unlock would then ask for a password that is not yours.
+*Mitigation:* never type a master password that someone else gave you; deny a
+restore you did not start.
+
 ### L10 — The vault can be attacked offline
 
 Anyone with a copy of the file or one of its backups can try passwords at a
@@ -414,7 +429,11 @@ processes. Never put a secret on a command line; pass it through `run`.
 Any process of your user can lock the vault, keep dialogs coming (one at a
 time, at most eight waiting), or stop the agent. Opening a crafted vault file
 with extreme KDF parameters can make unlocking very slow (files over 128 MiB
-are refused, but KDF parameters are not yet bounded). A save or a backup on
+are refused, but KDF parameters are not yet bounded). A `restore` opens a
+file its requester names, with that file's parameters, but only after your
+approval, the current master password where it is asked for, and a password
+typed for the backup; until it is done no other dialog is shown, and a lock
+still works. A save, a restore or a backup on
 a file system that stops answering holds the agent's state until it
 returns, and with it every lock, the vault unlocked; a FIFO put in place of
 the vault file or of a directory they sync does not (P9). These are annoyances,
@@ -479,7 +498,11 @@ example in GNOME Keyring).
 The agent refuses to save if the vault file changed since it was loaded and
 checks again right before replacing it, but the check and the rename are not
 atomic: KeePassXC or a sync client saving at that exact moment can lose its
-change. Only one program should write the vault at a time — lock the agent
+change. A restore checks in the same way that the file is the one it read when
+it began. It gives that file its second name before the check, so a program
+that replaces the file between the check and the rename loses its version; one
+that writes into the same file changes the copy kept as well.
+Only one program should write the vault at a time — lock the agent
 (`rusthorse lock`) before editing in KeePassXC. A lock does not reserve
 the vault: another program can ask the agent to unlock it while KeePassXC
 has the file, and the agent mode that would have refused that (ADR 0007's
@@ -675,19 +698,19 @@ The agent stops a request whose requester went away only while a dialog for
 it is open or waited for, and at its checks before each effect, the last of
 them after the waits that P16 names. What remains unguarded is a departure
 during the effect. A requester that leaves after the last
-check is too late: a save, a backup or a vault's creation under way is
-completed (a vault created so is not put in use: it stays locked), or the
+check is too late: a save, a backup, a restore or a vault's creation under way
+is completed (a vault created so is not put in use: it stays locked), or the
 value, names or listing put in an answer nobody reads (and a keyring listing
 kept for that program); a command has started — with the secrets in its
 environment — and is then stopped by the run's own watch (`SIGTERM`,
 `SIGKILL` 3 seconds later), its grants ended first. A record written before
 its effect — an unlock's `unlocked`, a password change's `changed`, a vault's
-`created`, a grant's `created` — has a check right before it and another
+`created`, a restore's `restored`, a grant's `created` — has a check right before it and another
 right before its effect (for a grant, the next check): it stays when the
 requester leaves between the two, and the second then stops the request
 before it acts: `aborted` follows (for a grant, `ended`). Between them the
-record waits for the audit log and is written; then, for an unlock and a
-password change, the agent waits for the lock of its state, which a save or a
+record waits for the audit log and is written; then, for an unlock, a
+password change and a restore, the agent waits for the lock of its state, which a save or a
 backup can hold for a while; for a grant, it waits for the registry's lock to
 note the record and, after the last grant's, draws the tokens and prepares
 the installs, waiting for that lock again. The registry of grants has a lock
@@ -706,7 +729,7 @@ which is not a use of the vault. The start of a run's brokers, which is one
 step: the credentials reach the agent's own brokers after the check before
 it, and the tokens leave only with the command, after the last check. And, when the `aborted` record
 cannot be written — it is written best effort — the earlier record
-(`unlocked`, `changed`, `created`, a grant's `created`) alone. An import read
+(`unlocked`, `changed`, `created`, `restored`, a grant's `created`) alone. An import read
 by the agent is checked before its values are read and again before it is
 saved, so a requester that leaves while the keyring or the `.env` file is
 read is noticed only then. A connection is
@@ -851,6 +874,7 @@ those uses, with L3–L5 ([ADR 0013](adr/0013-credential-broker.md#scope-amendme
 | 2026-11-20 | The package installed again on the maintainer's machine (a record of a result; not a review). | `rusthorse doctor`, run by the maintainer: fifteen lines ok, one warning (the X11 session, L2). The installed programs are those of the package built from `36d6d15`. Not a first installation, and nothing was used; see below. |
 | 2026-11-20 | "Why Rusthorse, not just KeePassXC": the comparison and its links, reviewed by Gemini and Codex (AI-assisted). | Gemini checked 53 statements: 46 confirmed and seven corrected. Codex: not ready with WHY01–WHY17 (WHY04 and WHY12 medium, fifteen low); then not ready with WHY18–WHY19 low; all corrected, then ready. Documentation only; see the entry of this date below. |
 | 2026-12-26 | "Allow for N" and remembered approvals removed, by the maintainer's decision ([ADR 0014](adr/0014-no-remembered-approvals.md)); reviewed by Codex (AI-assisted). | Codex: not ready with REM01–REM15 (REM01–REM03 medium, twelve low), none in how a run is approved; all corrected. Its check of the corrections: not ready with REM03 still open and REM16–REM21 low; corrected, then ready, with REM22–REM23 low, also corrected; see the entry of this date below. |
+| 2026-12-26 | `restore`, written again from scratch: an independent review by a second instance of the implementing model (AI-assisted), Gemini's review, the checks and 37 mutations. | First review: RB01 and RB02 medium and RB03–RB13 low, fixed. **Codex did not review it as first written:** the service refused the request three times, and the maintainer accepted a review by Gemini instead, for this change only. Codex reviewed its integration with the removal above: not ready with INT01–INT07 (three medium), corrected; then ready, with INT08–INT12 low, corrected in the documents. Gemini (`gemini-4-neon-high`): not ready; nine medium (one rejected) and ten low, dispositions below. Confirmation: ready, no medium or higher finding left; two low. |
 
 Findings of the 2026-10-31 review and what was done:
 
@@ -5995,3 +6019,134 @@ after the second did not run. One broker test,
 `bodies_keep_their_room_until_the_destination_answers`, failed once under
 heavy load and passed in later runs; its code is not part of this
 change. Neither is fixed here.
+
+### 2026-12-26 — Restoring a backup through the agent, written again
+
+`restore` (protocol 12), `rusthorse restore` and the manager's **Restore a
+backup…** were written from the maintainer's decisions of issue 4 and from
+`main` at `91dd2cd`. An earlier implementation on a server that was not
+available was not used: its reviews say nothing about this code, and none
+is claimed here.
+
+**Independent review** (AI-assisted: another instance of the model that
+wrote the code, which read the whole change and ran four probes). It is
+weaker than a review by another model. Its verdict was *not ready*: two
+medium and eleven low findings, none high. All were accepted and fixed; the
+fixes were tested, but that reviewer did not read them again.
+
+| Finding | Disposition |
+|---|---|
+| Medium — RB01: a wrong current password for a KDBX 3 vault was reported as a damaged file, with the advice to move it elsewhere. That format mostly shows a wrong password as a decryption that fails. | **Fixed:** for a file older than KDBX 4 that failure is a wrong password, with its three attempts (`Vault::check_bytes`). A damaged KDBX 3 file can then be called a wrong password; the protocol and the installation guide say so. `unlock` has the older form of this fault, which was there before and is not changed here. |
+| Medium — RB02: `docs/protocol.md` still named protocol 11, at its head and in its example. | **Fixed;** a test now compares the document with `PROTOCOL_VERSION`. |
+| Low — RB03: a directory moved aside that could not go back was answered with "nothing was changed". | **Fixed:** the answer is `outcome_unknown` and names where the directory is. |
+| Low — RB04: no test for a directory that cannot be synced after the replacement. | **Fixed:** a unit test makes that sync fail. |
+| Low — RB05: a temporary file left by an agent that was killed stopped a later agent with the same process ID. | **Fixed:** the next free name is taken; the file left is not touched. |
+| Low — RB06: an approved restore did not postpone the idle lock. | **Fixed.** |
+| Low — RB07: a failure to find a name for the kept file was reported as one to examine the vault's path. | **Fixed:** its own message, and no name is looked for when nothing is there. |
+| Low — RB08: a test's comment described something it did not check. | **Fixed:** removed. |
+| Low — RB09: a symbolic link at the vault's path had no test. | **Fixed:** a test, and a sentence in the installation guide: the link is what is kept. |
+| Low — RB10: the test with a file lease could fail when another test's child held the file open. | **Fixed:** it tries again for a while. |
+| Low — RB11: the test of two restores at once relied on a sleep. | **Fixed:** replaced by one that waits until the second is queued. |
+| Low — RB12: identifiers in comments that no document defined. | **Fixed:** removed. |
+| Low — RB13: the manager's guide lacked a comma; ADR 0007's list of amendments, the architecture's text on syncs and the installation guide's text on `vault.kdbx.bak` did not mention `restore`. | **Fixed.** |
+
+**Mutation checks**, on temporary copies with their own build directories: 36
+mutations of `src/agent.rs`, `src/restore.rs`, `src/vault.rs` and
+`src/main.rs`, each caught by at least one test, all run on the code as
+corrected after Gemini's review. They include reading the backup before the
+dialogs or before the current password, skipping or accepting any current
+password, ignoring a lock, taking a file that cannot be opened for one that is
+no vault, overwriting a kept copy, not ending grants, and RB01, RB03–RB06,
+RG01–RG04, RG06, RG07, RG09, RG11 and RG14. One more, in the manager, is for
+RG05. RB07, RB09, RG13 and the manager's form have none of their own.
+
+**The manager's widget test and GTK 4.22.** `desktop_flow` failed on this
+machine (GTK 4.22.4), three times out of three also at `91dd2cd`: the file
+dialog loads its first folder in the background, and what the test did before
+that ended was lost. The test now waits for it. When that dialog opens a file,
+it can also mark the folder's first item instead of the file typed in the
+form; the test checks the folder and chooses the file itself.
+
+**Not covered.** The dialogs were not seen on a real desktop, and no real
+vault was restored. A power loss was not simulated beyond the failed sync.
+GTK's development packages are not installed on this machine: the dialog and
+the manager were built with hand-written pkg-config files that point to the
+installed libraries.
+
+**The review by Codex is missing.** It was asked for three times on
+2026-12-26, twice in one session and once in a new one. Each time the service
+stopped it within a minute, before any finding: "This content was flagged for
+possible cybersecurity risk." The maintainer, who requires that review before
+a commit, accepted one by Gemini in its place for this change.
+
+**Review by Gemini** (AI-assisted, `gemini-4-neon-high`, five reviewers and a
+coordinator; it read the change and the documents, and proved five findings
+on a copy). Its verdict was *not ready*: no high finding, nine medium and ten
+low. It confirmed RB01, RB02, RB04–RB07 and RB09–RB12, and found RB03, RB08
+and RB13 fixed only in part. Each finding was checked in the code before it
+was accepted.
+
+| Finding | Disposition |
+|---|---|
+| Medium — RG01: when a directory moved aside could not go back (RB03), the vault was locked but the broker's grants did not end, and the answer did not say that it was locked. | **Fixed:** that outcome now takes the same path as a completed restore; a unit test. |
+| Medium — RG02: moving that directory, and moving it back, used a plain rename, which replaces an empty directory without a word. | **Fixed:** each name is first taken by making a directory there, which fails if the name exists. (`renameat2`, which the review suggested, is not in `nix` for musl.) Tests for both ways. |
+| Medium — RG03: a new file that could not be written was `invalid_request`; the protocol says `internal`. | **Fixed;** a test of each failure's code. |
+| Medium — RG04: a vault file deleted, or replaced by a directory, during the restore was `internal`; the protocol says `vault_changed`. The unit test only asked for an error. | **Fixed:** it is compared before it gets its second name, and again if that fails; the test asks for the exact error. |
+| Medium — RG05: the manager's group filter kept the names of the groups after a lock. | **Fixed** in a commit of its own: that was so for every lock before `restore` existed. |
+| Medium — RG06: with the vault unlocked, no test had a file at its path with another password, nor a lock with the file still there. | **Fixed:** tests of both. The code was right. |
+| Medium — RG07: the test that every grant ends used only grants still starting, which end on any lock; the warning about them had no test. | **Fixed:** the grants are active and told to go on through automatic locks; the warning is checked. |
+| Medium — RG08: a test that subtracts ten minutes from an `Instant` would panic on a computer started less than ten minutes before. | **Rejected:** not on Linux, where an `Instant` can lie before the start; ten years were subtracted without a panic, with Rust 1.89 and the current one. |
+| Medium — RG09: no test that passwords stay out of the log and the messages, that a restore cannot be remembered, nor of a backup that is too large, of a later version, unreadable or a broken link, and few of the error codes. | **Fixed:** tests of each. The code was right. |
+| Low — RG10: after a request that fails, the manager may show the state from before for up to five seconds, when a status check was already under way. | **Open:** older than this change, and the next check corrects it. |
+| Low — RG11: `rusthorse restore` needed its current directory for an absolute path too, and an empty path led to dialogs. | **Fixed,** with a test, for the directory. The empty path was already refused by the command line's parser. |
+| Low — RG12: the manager's form does not check whether another one is open. | **Not changed:** the forms are modal, so the window's buttons cannot open a second one. |
+| Low — RG13: more copies of the encrypted files in memory than needed, and a file that is too large was read before it was refused. | **Fixed:** the size is checked first, the bytes are not copied to be opened, and the vault's are dropped once its password was checked. |
+| Low — RG14: a vault path that ends in a slash was refused only after the dialogs. | **Fixed:** refused before any. |
+| Low — RG15 to RG17: `cli.md`, `protocol.md`, ADR 0007, `manager.md` and P9 left out `restore` or this outcome in places. | **Fixed.** |
+| Low — RG18: the manager's test restored a backup equal to the vault. | **Fixed:** the vault changes after the backup, and the change is gone afterwards. |
+| Low — RG19: a comment of a test said more than it did; four edge cases had no test; two tests had no guard for a panic. | **Fixed** but for the guards: the helper process ends when its input closes, which a panic does too, and the switch belongs to the test's own thread. |
+
+**Confirmation by Gemini** of those dispositions, by reading: *ready*, with no
+medium or higher finding left, and agreement with the rejection of RG08. Two
+low findings: RG20, that P16 left `restore` out of what holds the agent's
+state, is **fixed**. RG21 is **accepted**: after a directory went back, a
+failed sync of its parent is not reported, so a power loss right then could
+leave it under the kept name although the answer says that nothing changed;
+and an agent killed between taking a name and the rename leaves an empty
+directory there. Neither loses or replaces anything.
+
+**Integration with the removal of "Allow for N".** The two changes of
+2026-12-26 were written side by side, each as protocol 12. The removal went to
+`main` first, so `restore` is protocol **13**; the text above says 12, as when
+it was reviewed. In the agent, the check of a dialog's size and the recording
+of a decision, which `restore` calls apart from each other, lost what they did
+for remembered approvals. Two tests of `restore` used a remembered approval to
+show that nothing had changed. Both now check the status and run a command,
+which must succeed without a password dialog.
+
+Codex (AI-assisted), which had refused to review `restore`, reviewed this
+integration by reading: *not ready*, with three medium and four low findings,
+none of them a way past an approval. All are corrected.
+
+| Finding | Severity | What was done |
+|---|---|---|
+| INT01: `docs/protocol.md` still said protocol 12, at its head and in its example | Medium | Corrected; two tests that compare the document with the code had failed on it. |
+| INT02: a test ran a command to show that the vault was still unlocked, but the scripted dialog types the right password when none is queued | Medium | The queued answer is a cancelled dialog, and no password may be asked for; the second test does the same while the vault's file is away. |
+| INT03: the steps for a forgotten master password moved the vault to a fixed name, which could replace an earlier copy | Medium | They move it into a new directory, and stop at the first step that fails. |
+| INT04: a lock during the last password dialog, answered with nothing, was reported as `cancelled`, not `locked`; nothing was changed either way | Low | The lock is checked after an empty answer too. Test: `a_lock_during_the_last_empty_answer_stops_the_restore`. |
+| INT05: the architecture and P3 said that every approved request checks the vault's generation, which `restore` does not | Low | They state its rule. |
+| INT06: the notes on protocols 12 and 13 left out that `rusthorse status` answers, with a warning | Low | Corrected. |
+| INT07: the guide for users of AI agents gave exit status 125 for any denial; it is 4 outside `run` | Low | Corrected. |
+
+Its check of the corrections: *ready*, INT01–INT07 closed, with five low
+findings, corrected in the documents only; it did not see that text.
+
+| Finding | Severity | What was done |
+|---|---|---|
+| INT08: a lock during a password dialog that is then cancelled, or not answered, gives `cancelled`, not `locked` | Low | Kept: the restore stops either way, with nothing read or changed. The protocol says so. |
+| INT09: P3 promised that the replaced file is the one examined; the check and the rename are two steps (L15) | Low | Corrected. |
+| INT10: the architecture's rule on generations also covered approved requests that do not use the vault, such as `dotenv_names` | Low | Narrowed. |
+| INT11: the guide for users of AI agents promised a record of a denial, also when the log cannot be written | Low | Corrected. |
+| INT12: the steps for a forgotten password name the default path, which may not be the vault's | Low | They say to check `rusthorse status` first. |
+
+Removing the new check of INT04 makes its test fail.

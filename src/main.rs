@@ -133,6 +133,13 @@ enum Command {
         /// Destination file (must not exist).
         dest: PathBuf,
     },
+    /// Put a backup in the vault's place (requires approval). The agent asks
+    /// for the current master password, then for the one the backup was made
+    /// with, and leaves the vault locked. The file replaced is kept.
+    Restore {
+        /// The backup, as `rusthorse backup` wrote it.
+        backup: PathBuf,
+    },
     /// Open an entry's URL (its access link) in the default browser.
     Open {
         /// Entry name or Group/Name path.
@@ -697,6 +704,14 @@ fn dispatch(command: Command, client: &Client) -> anyhow::Result<u8> {
                 .context("the backup path is not valid UTF-8")?
                 .to_string();
             simple(client, &Request::Backup { path })
+        }
+        Command::Restore { backup } => {
+            let path = std::path::absolute(&backup)
+                .with_context(|| format!("cannot resolve {:?}", backup.display().to_string()))?
+                .to_str()
+                .context("the backup path is not valid UTF-8")?
+                .to_string();
+            simple(client, &Request::Restore { path })
         }
         Command::Run(args) => run(client, args),
         Command::Grants(args) => grants(client, args),

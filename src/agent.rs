@@ -14,6 +14,7 @@
 //! | edit     | yes          | approval (+ value dialog when asked)           |
 //! | remove   | yes          | approval                                       |
 //! | reveal   | yes          | approval                                       |
+//! | restore  | no           | approval, then the current master password (always while unlocked; while locked, if there is a vault file) and the backup's |
 //! | run      | yes          | approval                                       |
 //! | broker_run_v2 | yes     | approval                                       |
 //! | grants, revoke_grant | no | none                                         |
@@ -61,6 +62,7 @@ use crate::protocol::{
     SettingsInfo, StatusInfo, ValueChange,
 };
 use crate::redact::Redactor;
+use crate::restore::{self, Current, ReplaceError, Staged};
 use crate::session_lock;
 use crate::supervise::poll_raw;
 use crate::ui::{ApprovalRequest, Connection, Decision, Prompt, Typed, Ui};
@@ -734,6 +736,7 @@ impl Agent {
                 purpose,
             } => self.reveal(peer, &name, notes, purpose),
             Request::Backup { path } => self.backup(peer, &path),
+            Request::Restore { path } => self.restore(peer, &path),
             Request::KeyringItems => self.keyring_items(peer),
             Request::DotenvNames { path } => self.dotenv_names(peer, &path),
             Request::ImportFrom {
@@ -1347,7 +1350,17 @@ impl Agent {
         event: AuditEvent,
         peer: &Peer,
     ) -> Result<(), Failure> {
-        let length = crate::ui::approval_text(&request).chars().count();
+        self.approval_fits(&request)?;
+        let decision = {
+            let _dialog = self.dialog()?;
+            self.show_approval(&request, peer)?
+        };
+        self.decided(decision, event)
+    }
+
+    /// Refuse an approval dialog that could not be shown whole.
+    fn approval_fits(&self, request: &ApprovalRequest) -> Result<(), Failure> {
+        let length = crate::ui::approval_text(request).chars().count();
         if length > MAX_DIALOG_CHARS {
             return Err(Failure::invalid(format!(
                 "this request has too much detail to show in one dialog ({length} characters, \
@@ -1358,7 +1371,7 @@ impl Agent {
         // screen: a value that wraps over many lines must not push the rest
         // out of sight. Rusthorse's own dialog scrolls instead, and keeps
         // Allow disabled until the end has been reached.
-        if let Some(height) = crate::ui::approval_too_tall(&request)
+        if let Some(height) = crate::ui::approval_too_tall(request)
             && self.ui.limits_height()
         {
             return Err(Failure::invalid(format!(
@@ -1367,10 +1380,11 @@ impl Agent {
                 crate::ui::metrics::MAX_HEIGHT
             )));
         }
-        let decision = {
-            let _dialog = self.dialog()?;
-            self.show_approval(&request, peer)?
-        };
+        Ok(())
+    }
+
+    /// Record the human's decision, and go on only if it allows the request.
+    fn decided(&self, decision: Decision, event: AuditEvent) -> Result<(), Failure> {
         match decision {
             Decision::RequesterGone => Err(self.dialog_abandoned(event)),
             Decision::Deny => {
@@ -2402,6 +2416,396 @@ impl Agent {
             "backup written to {} and verified: it opens with the current master password and holds {count} entries",
             dest.display()
         )))
+    }
+
+    /// Put the backup at `path` in the vault's place. The human approves it,
+    /// proves they know the current master password, and only then is the
+    /// backup read; they type the password it was made with, which must open
+    /// it. The vault is then locked and its file replaced, what was there
+    /// being kept under another name.
+    ///
+    /// The current password is what keeps a program from having its own
+    /// vault, with a password it knows, put in the place of the human's:
+    ///
+    /// - While the vault is unlocked it is always asked for, and compared
+    ///   with the one the agent holds, whatever is at the vault's path. Any
+    ///   lock before that comparison stops the restore, even if the vault is
+    ///   unlocked again: a requester can lock without approval, and must not
+    ///   thereby choose how the password is checked.
+    /// - While it is locked it is asked for if the file at the vault's path
+    ///   begins as a KDBX file does, and must open that file. With nothing
+    ///   there, or something that is no vault (the dialog then warns), there
+    ///   is nothing to check it against. What cannot be examined refuses the
+    ///   restore before any dialog.
+    fn restore(&self, peer: &Peer, path: &str) -> Result<Response, Failure> {
+        let backup = PathBuf::from(path);
+        if !backup.is_absolute() {
+            return Err(Failure::invalid("the backup path must be absolute"));
+        }
+        let vault = &self.config.vault;
+        // One restore at a time, and no unlock and no new vault until this
+        // one ends: they need the dialog lock too. A lock can still come.
+        let _dialog = self.dialog()?;
+        let (unlocked, locks) = {
+            let state = self.state();
+            (state.vault.is_some(), state.locks)
+        };
+        let not_examined = |e: io::Error| {
+            Failure::invalid(format!(
+                "cannot tell what is at the vault's path, {}: {e}; nothing was asked and nothing \
+                 was changed",
+                vault.display()
+            ))
+        };
+        let mut current = Current::examine(vault).map_err(not_examined)?;
+        if unlocked {
+            // The password is compared with the one held, not with the file.
+            current.forget_bytes();
+        }
+        let replaces = !matches!(current, Current::Absent);
+        // Without a file there, nothing is kept, and this is not used.
+        let kept = if replaces {
+            restore::kept_name(vault).map_err(|e| {
+                Failure::invalid(format!(
+                    "there is no name to keep the current file under: {e}; nothing was asked and \
+                     nothing was changed"
+                ))
+            })?
+        } else {
+            PathBuf::new()
+        };
+
+        let shown = backup.display().to_string();
+        let event = AuditEvent::new("restore", peer);
+        let request = restore_approval(
+            &shown,
+            &vault.display().to_string(),
+            &kept.display().to_string(),
+            &current,
+            unlocked,
+            self.registry.count_live(),
+            &peer.describe(),
+        );
+        let asks_current = unlocked || matches!(current, Current::Vault { .. });
+        let current_prompt = |notice| Prompt {
+            title: "Rusthorse — restore a backup".into(),
+            headline: "Type the CURRENT master password of the vault.".into(),
+            explanation: "The backup's own master password is asked for next.".into(),
+            notice,
+            details: vec![
+                ("Vault".into(), vault.display().to_string()),
+                ("Requested by (unverified)".into(), peer.describe()),
+            ],
+            field: "Current master password".into(),
+            confirm: "Next".into(),
+        };
+        let backup_prompt = |notice| Prompt {
+            title: "Rusthorse — restore a backup".into(),
+            headline: "Type the master password the BACKUP was made with.".into(),
+            explanation: "It becomes the vault's master password.".into(),
+            notice,
+            details: vec![
+                ("Backup".into(), shown.clone()),
+                ("Requested by (unverified)".into(), peer.describe()),
+            ],
+            field: "Master password of the backup".into(),
+            confirm: "Restore".into(),
+        };
+        // Every dialog is measured before the first is shown.
+        self.approval_fits(&request)?;
+        if asks_current {
+            self.attempts_fit(&current_prompt)?;
+        }
+        self.attempts_fit(&backup_prompt)?;
+
+        // What stops an approved restore is on record.
+        let stopped = |failure: Failure| {
+            let _ = self.audit.record(
+                &event
+                    .clone()
+                    .outcome("failed")
+                    .detail(failure.message.clone()),
+            );
+            failure
+        };
+        let decision = self.show_approval(&request, peer)?;
+        self.decided(
+            decision,
+            event.clone().detail(if replaces {
+                format!(
+                    "{shown}; the current file is to be kept as {}",
+                    kept.display()
+                )
+            } else {
+                shown.clone()
+            }),
+        )?;
+        // An approved use of the vault, as any other: it is not to lock for
+        // idleness while its password is typed.
+        self.touch();
+
+        if unlocked {
+            // Never the file instead: see above.
+            let held = |check: &dyn Fn(&Vault) -> bool| {
+                let state = self.state();
+                match &state.vault {
+                    Some(vault) if state.locks == locks => Ok(check(vault)),
+                    _ => Err(Failure::new(
+                        ErrorCode::Locked,
+                        "the vault was locked before its current master password was checked; \
+                         the backup was not read and nothing was changed",
+                    )),
+                }
+            };
+            self.ask_until_right(
+                peer,
+                &event,
+                &current_prompt,
+                RestorePassword::Current,
+                || held(&|_| true).map(|_| ()).map_err(stopped),
+                |password| held(&|v| v.password_matches(&password)).map_err(stopped),
+            )?;
+        } else if let Current::Vault { bytes, .. } = &current {
+            self.ask_until_right(
+                peer,
+                &event,
+                &current_prompt,
+                RestorePassword::Current,
+                || Ok(()),
+                |password| match Vault::check_bytes(bytes, password) {
+                    Ok(_) => Ok(true),
+                    Err(VaultError::WrongPassword) => Ok(false),
+                    Err(_) => Err(stopped(Failure::invalid(format!(
+                        "the vault file {} is damaged: it begins as a KeePass file but does not \
+                         open, so its master password cannot be checked. The backup was not read \
+                         and nothing was changed. If you know why, move that file elsewhere and \
+                         restore again",
+                        vault.display()
+                    )))),
+                },
+            )?;
+        }
+        current.forget_bytes();
+
+        // The backup is read for a requester still there, and only now: what
+        // the answers say about the file is for one who knows the password.
+        self.stop_if_gone(
+            peer,
+            "before the backup was read; nothing was changed",
+            || event.clone(),
+        )?;
+        let unchanged = |why: String| Failure::invalid(format!("{why}; nothing was changed"));
+        let bytes = restore::read_backup(&backup).map_err(|why| stopped(unchanged(why)))?;
+        let mut count = 0;
+        self.ask_until_right(
+            peer,
+            &event,
+            &backup_prompt,
+            RestorePassword::Backup,
+            || Ok(()),
+            |password| match Vault::check_bytes(&bytes, password) {
+                Ok(entries) => {
+                    count = entries;
+                    Ok(true)
+                }
+                Err(VaultError::WrongPassword) => Ok(false),
+                Err(_) => Err(stopped(unchanged(format!(
+                    "{shown} is damaged: it begins as a KDBX 4 file but does not open"
+                )))),
+            },
+        )?;
+
+        self.stop_if_gone(
+            peer,
+            "before the vault was replaced; nothing was changed",
+            || event.clone(),
+        )?;
+        // The bytes that were checked, not the file: that may be another now.
+        let staged = Staged::write(vault, &bytes).map_err(|e| {
+            stopped(Failure::new(
+                ErrorCode::Internal,
+                format!(
+                    "cannot write the backup next to {}: {e}; nothing was changed",
+                    vault.display()
+                ),
+            ))
+        })?;
+        self.stop_if_gone(
+            peer,
+            "before the vault was replaced; nothing was changed",
+            || event.clone(),
+        )?;
+        // Recorded first: if the audit log cannot be written, nothing is
+        // replaced. If the requester goes away meanwhile, `aborted` follows
+        // it; if the replacement fails, `failed` does.
+        self.record(event.clone().outcome("restored").detail(if replaces {
+            format!(
+                "{shown} ({count} entries); the file it replaces is kept as {}",
+                kept.display()
+            )
+        } else {
+            format!("{shown} ({count} entries)")
+        }))?;
+        // Under the state lock, so that no save of the vault in use, and no
+        // backup of it, comes between the lock and the new file.
+        let mut state = self.state_unless_gone(
+            peer,
+            "after the restore was recorded; nothing was changed",
+            || event.clone(),
+        )?;
+        let unfinished = match staged.put_in_place(&current, &kept) {
+            Ok(()) => None,
+            // Either way what is at the vault's path changed.
+            Err(e @ (ReplaceError::NotDurable(_) | ReplaceError::MovedAside { .. })) => Some(e),
+            Err(e) => {
+                drop(state);
+                let code = match e {
+                    ReplaceError::Changed => ErrorCode::VaultChanged,
+                    _ => ErrorCode::Internal,
+                };
+                return Err(stopped(Failure::new(
+                    code,
+                    format!("{e}; nothing was changed"),
+                )));
+            }
+        };
+        // Nobody saw the vault open and its file replaced: the lock on the
+        // state was held throughout. As for `lock`, every grant ends.
+        state.lock();
+        let ending = self.registry.decide(Which::All, EndReason::VaultChanged);
+        drop(state);
+        ending.complete();
+
+        let kept = if replaces {
+            format!(" What was in its place is kept as {}.", kept.display())
+        } else {
+            String::new()
+        };
+        match unfinished {
+            None => {}
+            Some(ReplaceError::NotDurable(e)) => {
+                return Err(Failure::new(
+                    ErrorCode::OutcomeUnknown,
+                    format!(
+                        "the backup is in the vault's place, but syncing its directory failed \
+                         ({e}), so that may not survive a crash or a power loss. The vault was \
+                         locked.{kept}"
+                    ),
+                ));
+            }
+            Some(e) => {
+                return Err(stopped(Failure::new(
+                    ErrorCode::OutcomeUnknown,
+                    format!("{e}. The vault was locked."),
+                )));
+            }
+        }
+        Ok(ok(format!(
+            "backup restored to {} ({count} entries). The vault is locked: unlock it with the \
+             master password the backup was made with.{kept}",
+            vault.display()
+        )))
+    }
+
+    /// Refuse a prompt that could not be shown whole on one of its attempts:
+    /// it is measured with each line that may come first, at its longest.
+    fn attempts_fit(&self, prompt: &dyn Fn(Option<String>) -> Prompt) -> Result<(), Failure> {
+        for notice in [nothing_typed, wrong_password] {
+            let prompt = prompt(Some(notice(UNLOCK_ATTEMPTS)));
+            let length = crate::ui::prompt_text(&prompt).chars().count();
+            if length > MAX_DIALOG_CHARS
+                || (self.ui.limits_height() && crate::ui::prompt_too_tall(&prompt).is_some())
+            {
+                return Err(Failure::invalid(
+                    "a password dialog of this restore would be too long to show (a path, or the \
+                     requester chain); nothing was asked and nothing was changed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask for one of the two master passwords of a restore, until `is_right`
+    /// says that it is, at most [`UNLOCK_ATTEMPTS`] times (an empty answer is
+    /// one). `ready` is asked before each dialog. The caller holds the dialog
+    /// lock.
+    fn ask_until_right(
+        &self,
+        peer: &Peer,
+        event: &AuditEvent,
+        prompt: &dyn Fn(Option<String>) -> Prompt,
+        which: RestorePassword,
+        ready: impl Fn() -> Result<(), Failure>,
+        mut is_right: impl FnMut(SecretString) -> Result<bool, Failure>,
+    ) -> Result<(), Failure> {
+        let (whose, unchanged) = match which {
+            RestorePassword::Current => (
+                "the current master password",
+                "the backup was not read and nothing was changed",
+            ),
+            RestorePassword::Backup => ("the backup's master password", "nothing was changed"),
+        };
+        let said = |outcome: &str| event.clone().outcome(outcome).detail(whose);
+        let mut notice = None;
+        let mut tried = false;
+        for attempt in 1..=UNLOCK_ATTEMPTS {
+            ready()?;
+            let password = match self.show_password(&prompt(notice.take()), peer)? {
+                Typed::Value(password) => password,
+                Typed::Cancelled => {
+                    self.record(said("cancelled"))?;
+                    return Err(Failure::new(
+                        ErrorCode::Cancelled,
+                        format!("restore cancelled; {unchanged}"),
+                    ));
+                }
+                Typed::TimedOut => {
+                    self.record(said("timed_out"))?;
+                    return Err(Failure::new(
+                        ErrorCode::Cancelled,
+                        format!("nobody typed {whose} in time; {unchanged}"),
+                    ));
+                }
+                Typed::RequesterGone => {
+                    return Err(self.dialog_abandoned(event.clone().detail(whose)));
+                }
+            };
+            if password.is_empty() {
+                // `is_right` does not see it, and this may be the last one.
+                ready()?;
+                notice = Some(nothing_typed(attempt));
+                continue;
+            }
+            tried = true;
+            if is_right(password)? {
+                return Ok(());
+            }
+            self.record(said("wrong_password"))?;
+            notice = Some(wrong_password(attempt));
+        }
+        if !tried {
+            self.record(
+                event
+                    .clone()
+                    .outcome("cancelled")
+                    .detail(format!("{whose}: nothing was typed")),
+            )?;
+            return Err(Failure::new(
+                ErrorCode::Cancelled,
+                format!("restore cancelled: {whose} was not typed; {unchanged}"),
+            ));
+        }
+        Err(Failure::new(
+            ErrorCode::UnlockFailed,
+            match which {
+                RestorePassword::Current => {
+                    format!("wrong current master password for the vault; {unchanged}")
+                }
+                RestorePassword::Backup => {
+                    format!("wrong master password for the backup; {unchanged}")
+                }
+            },
+        ))
     }
 
     /// Run a command with secrets in its environment: a `run`, or, with
@@ -3619,6 +4023,83 @@ fn read_dotenv(path: &str, prefix: Option<&str>) -> Result<crate::import::Dotenv
             .map(|name| format!("{prefix}{name}"))
             .collect(),
     })
+}
+
+/// The master passwords that a restore asks for.
+#[derive(Clone, Copy)]
+enum RestorePassword {
+    Current,
+    Backup,
+}
+
+/// The line that begins a restore's password dialog after an empty answer.
+fn nothing_typed(attempt: u32) -> String {
+    format!(
+        "Nothing was typed (attempt {attempt} of {UNLOCK_ATTEMPTS}). Type the password, then \
+         click the button."
+    )
+}
+
+/// The same after a wrong password.
+fn wrong_password(attempt: u32) -> String {
+    format!("Wrong password (attempt {attempt} of {UNLOCK_ATTEMPTS}).")
+}
+
+/// What the human approves before a restore: `backup` in the place of
+/// `vault`, where `current` is, which is kept as `kept`.
+fn restore_approval(
+    backup: &str,
+    vault: &str,
+    kept: &str,
+    current: &Current,
+    unlocked: bool,
+    grants: usize,
+    requester: &str,
+) -> ApprovalRequest {
+    let mut details = vec![
+        ("Backup".into(), backup.into()),
+        ("Vault".into(), vault.into()),
+    ];
+    let explanation = if matches!(current, Current::Absent) {
+        "The backup becomes the vault, with the master password it was made with."
+    } else {
+        details.push(("What is there now is kept as".into(), kept.into()));
+        "The backup takes the vault's place: its entries and its master password replace the \
+         current ones, and what changed since it was made is gone from the vault."
+    };
+    details.push(("Requested by (unverified)".into(), requester.into()));
+    let mut warnings = Vec::new();
+    match (current, unlocked) {
+        (Current::Vault { .. }, _) | (Current::Absent, false) => {}
+        (Current::Absent, true) => warnings.push(
+            "The vault is unlocked, but there is no vault file at its path: something moved or \
+             deleted it. Deny unless you know why."
+                .into(),
+        ),
+        (Current::NotAVault { reason, .. }, true) => warnings.push(format!(
+            "The vault is unlocked, but what is at its path is not a vault: {reason}. Something \
+             replaced it. Deny unless you know why."
+        )),
+        (Current::NotAVault { reason, .. }, false) => warnings.push(format!(
+            "What is at the vault's path cannot be read as a vault: {reason}. So its master \
+             password is not asked for. Deny unless you know why."
+        )),
+    }
+    warnings.push(
+        "Restore only a backup you made: whoever made it knows its master password, and could \
+         read everything you keep in the vault from then on."
+            .into(),
+    );
+    warnings.extend(ends_grants(grants));
+    ApprovalRequest {
+        title: "Rusthorse — restore a backup".into(),
+        summary: "Restore a backup?".into(),
+        explanation: explanation.into(),
+        command: None,
+        details,
+        facts: Vec::new(),
+        warnings,
+    }
 }
 
 fn describe_fields(entry: &NewEntry) -> String {
@@ -5609,6 +6090,403 @@ mod tests {
         grants_ended(dir.path());
         assert!(!marker.exists(), "a broker was started");
         assert_eq!(outcomes(dir.path(), "grant"), ["created", "ended"]);
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// Allows, and answers the password dialogs in order, running `at`'s
+    /// hook while the one with that index is open.
+    struct Restoring {
+        passwords: Mutex<std::collections::VecDeque<&'static str>>,
+        asked: Arc<Mutex<Vec<String>>>,
+        at: Mutex<Option<(usize, Hook)>>,
+        approval: Arc<Mutex<Option<ApprovalRequest>>>,
+    }
+
+    impl Ui for Restoring {
+        fn master_password(&self, prompt: &Prompt, _: Connection<'_>) -> anyhow::Result<Typed> {
+            let index = {
+                let mut asked = self.asked.lock().expect("lock");
+                asked.push(prompt.headline.clone());
+                asked.len() - 1
+            };
+            let hook = self
+                .at
+                .lock()
+                .expect("lock")
+                .take_if(|(at, _)| *at == index);
+            if let Some((_, hook)) = hook {
+                hook();
+            }
+            let next = self.passwords.lock().expect("lock").pop_front();
+            Ok(Typed::Value(SecretString::new(
+                next.unwrap_or_default().into(),
+            )))
+        }
+        fn secret_value(&self, _: &Prompt, _: Connection<'_>) -> anyhow::Result<Typed> {
+            unreachable!("no value expected")
+        }
+        fn approve(
+            &self,
+            request: &ApprovalRequest,
+            _: Connection<'_>,
+        ) -> anyhow::Result<Decision> {
+            *self.approval.lock().expect("lock") = Some(request.clone());
+            Ok(Decision::AllowOnce)
+        }
+    }
+
+    /// A backup in `dir` that opens with "the backup's".
+    fn backup_in(dir: &Path) -> PathBuf {
+        let path = dir.join("backup.kdbx");
+        let password = SecretString::new("the backup's".into());
+        drop(Vault::create(&path, password, KdfParams::INSECURE_FOR_TESTS).expect("create"));
+        path
+    }
+
+    /// A restore begun with the vault unlocked, and locked while the current
+    /// password is typed — in the second round, unlocked again as well: the
+    /// right password does not go on with it, and the backup is not read.
+    /// (No unlock can come through a request then: it waits for the dialog.)
+    #[test]
+    fn a_restore_begun_unlocked_stops_if_the_vault_is_locked_before_its_password_is_checked() {
+        // With the file still there, falling back to it would find the right
+        // password; with it moved away, it would ask for none.
+        for (again, moved) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault = vault_with(dir.path(), &["T"]);
+            let file = dir.path().join("vault.kdbx");
+            if moved {
+                std::fs::rename(&file, dir.path().join("moved")).expect("move");
+            }
+            let before = std::fs::read(&file).ok();
+            let elsewhere = tempfile::tempdir().expect("tempdir");
+            let reopened = again.then(|| vault_with(elsewhere.path(), &["T"]));
+            let agent: Arc<std::sync::OnceLock<Weak<Agent>>> = Arc::default();
+            let locking = Arc::clone(&agent);
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let ui = Restoring {
+                passwords: Mutex::new(["correct horse", "the backup's"].into()),
+                asked: Arc::clone(&asked),
+                approval: Arc::default(),
+                at: Mutex::new(Some((
+                    0,
+                    Box::new(move || {
+                        let agent = locking.get().and_then(Weak::upgrade).expect("agent");
+                        let mut state = agent.state();
+                        // The approval postponed the idle lock.
+                        assert!(state.last_used.elapsed() < Duration::from_secs(600));
+                        state.lock();
+                        state.vault = reopened;
+                    }),
+                ))),
+            };
+            let running = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+            agent.set(Arc::downgrade(&running)).expect("once");
+            {
+                let mut state = running.state();
+                state.vault = Some(vault);
+                state.last_used -= Duration::from_secs(600);
+            }
+            let failure = running
+                .restore(&Peer::agent(), "/nonexistent/backup.kdbx")
+                .expect_err("restored after a lock");
+            assert_eq!(failure.code, ErrorCode::Locked, "{}", failure.message);
+            assert_eq!(asked.lock().expect("lock").len(), 1);
+            assert_eq!(std::fs::read(&file).ok(), before);
+            assert_eq!(running.state().vault.is_some(), again);
+            assert_eq!(outcomes(dir.path(), "restore"), ["allowed_once", "failed"]);
+        }
+    }
+
+    /// A restore ends every grant, whatever its run chose for the automatic
+    /// locks: the vault its key came from is no longer the vault. One that
+    /// stops before the replacement ends none.
+    #[test]
+    fn a_restore_ends_every_grant_once_the_vault_is_replaced() {
+        for (password, ends) in [("wrong", false), ("the backup's", true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let vault = vault_with(dir.path(), &["T"]);
+            let backup = backup_in(dir.path());
+            let approval: Arc<Mutex<Option<ApprovalRequest>>> = Arc::default();
+            let ui = Restoring {
+                passwords: Mutex::new(["correct horse", password].into()),
+                asked: Arc::default(),
+                approval: Arc::clone(&approval),
+                at: Mutex::new(None),
+            };
+            let agent = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+            agent.state().vault = Some(vault);
+            let (run, ids, _) = grants_entered(&agent, 2);
+            for id in &ids {
+                let created = AuditEvent::new("grant", &Peer::agent()).outcome("created");
+                agent.audit.record(&created).expect("record");
+                run.mark_created(id);
+            }
+            // In use, and to go on through automatic locks.
+            run.make_active_for_a_test(crate::broker_grant::AutomaticLocks::Continue);
+            assert_eq!(agent.registry.count_live(), 2);
+            let restored = agent.restore(&Peer::agent(), backup.to_str().expect("utf8"));
+            assert_eq!(restored.is_ok(), ends);
+            let approval = approval.lock().expect("lock").take().expect("asked");
+            let warning = ends_grants(2).expect("a warning");
+            assert!(approval.warnings.contains(&warning));
+            assert_eq!(agent.state().vault.is_none(), ends);
+            let states: Vec<String> = agent.registry.list().into_iter().map(|g| g.state).collect();
+            assert_eq!(states.iter().all(|s| s == "revoked"), ends, "{states:?}");
+            run.finish(EndReason::CommandEnded);
+            grants_ended(dir.path());
+            let records = std::fs::read_to_string(dir.path().join("audit.jsonl")).expect("audit");
+            assert_eq!(records.contains(r#""reason":"vault_changed""#), ends);
+        }
+    }
+
+    /// A directory was in the vault's place, was moved aside and cannot go
+    /// back: something changed, so the vault is locked, every grant ends and
+    /// the answer says where the directory is.
+    #[test]
+    fn a_restore_that_moved_a_directory_and_stopped_has_an_unknown_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = vault_with(dir.path(), &["T"]);
+        let backup = backup_in(dir.path());
+        let file = dir.path().join("vault.kdbx");
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::create_dir(&file).expect("mkdir");
+        let ui = Restoring {
+            passwords: Mutex::new(["correct horse", "the backup's"].into()),
+            asked: Arc::default(),
+            approval: Arc::default(),
+            at: Mutex::new(None),
+        };
+        let agent = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+        agent.state().vault = Some(vault);
+        let (run, ids, _) = grants_entered(&agent, 1);
+        let created = AuditEvent::new("grant", &Peer::agent()).outcome("created");
+        agent.audit.record(&created).expect("record");
+        run.mark_created(&ids[0]);
+        restore::tests::MEANWHILE.set(Some(Box::new(move || {
+            std::fs::write(&file, "another program's").expect("write");
+        })));
+        let failure = agent
+            .restore(&Peer::agent(), backup.to_str().expect("utf8"))
+            .expect_err("restored");
+        assert_eq!(failure.code, ErrorCode::OutcomeUnknown);
+        for said in ["vault.kdbx.before-restore", "The vault was locked"] {
+            assert!(failure.message.contains(said), "{}", failure.message);
+        }
+        assert!(agent.state().vault.is_none(), "left unlocked");
+        assert_eq!(agent.registry.count_live(), 0, "a grant goes on");
+        assert!(dir.path().join("vault.kdbx.before-restore").is_dir());
+        run.finish(EndReason::CommandEnded);
+        grants_ended(dir.path());
+        assert_eq!(
+            outcomes(dir.path(), "restore"),
+            ["allowed_once", "restored", "failed"]
+        );
+    }
+
+    /// The backup in the vault's place, its directory not synced: one
+    /// of the failures after which what is at the vault's path has changed.
+    #[test]
+    fn a_restore_whose_directory_cannot_be_synced_has_an_unknown_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = vault_with(dir.path(), &["T"]);
+        let backup = backup_in(dir.path());
+        let ui = Restoring {
+            passwords: Mutex::new(["correct horse", "the backup's"].into()),
+            asked: Arc::default(),
+            approval: Arc::default(),
+            at: Mutex::new(None),
+        };
+        let agent = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+        agent.state().vault = Some(vault);
+        restore::tests::FAIL_SYNC.set(true);
+        let failed = agent.restore(&Peer::agent(), backup.to_str().expect("utf8"));
+        restore::tests::FAIL_SYNC.set(false);
+        let failure = failed.expect_err("synced");
+        assert_eq!(failure.code, ErrorCode::OutcomeUnknown);
+        for said in [
+            "the backup is in the vault's place",
+            "vault.kdbx.before-restore",
+        ] {
+            assert!(failure.message.contains(said), "{}", failure.message);
+        }
+        assert!(agent.state().vault.is_none(), "left unlocked");
+        assert_eq!(
+            std::fs::read(dir.path().join("vault.kdbx")).expect("vault"),
+            std::fs::read(&backup).expect("backup")
+        );
+        assert_eq!(
+            outcomes(dir.path(), "restore"),
+            ["allowed_once", "restored"]
+        );
+    }
+
+    /// A second restore waits for the first to end, and keeps what that put
+    /// there under a name of its own.
+    #[test]
+    fn restores_are_made_one_at_a_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(vault_with(dir.path(), &["T"]));
+        let backup = backup_in(dir.path());
+        let agent: Arc<std::sync::OnceLock<Weak<Agent>>> = Arc::default();
+        let second = Arc::new(Mutex::new(None));
+        let (starting, started) = (Arc::clone(&agent), Arc::clone(&second));
+        let (path, asked) = (backup.clone(), Arc::new(Mutex::new(Vec::new())));
+        let ui = Restoring {
+            passwords: Mutex::new(
+                [
+                    "correct horse",
+                    "the backup's",
+                    "the backup's",
+                    "the backup's",
+                ]
+                .into(),
+            ),
+            asked: Arc::clone(&asked),
+            approval: Arc::default(),
+            at: Mutex::new(Some((
+                0,
+                Box::new(move || {
+                    let agent = starting.get().and_then(Weak::upgrade).expect("agent");
+                    let other = Arc::clone(&agent);
+                    *started.lock().expect("lock") = Some(thread::spawn(move || {
+                        other
+                            .restore(&Peer::agent(), path.to_str().expect("utf8"))
+                            .is_ok()
+                    }));
+                    waiting_for_the_dialog(&agent, 1);
+                }),
+            ))),
+        };
+        let running = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+        agent.set(Arc::downgrade(&running)).expect("once");
+        let first = running.restore(&Peer::agent(), backup.to_str().expect("utf8"));
+        assert!(first.is_ok());
+        let second = second.lock().expect("lock").take().expect("started");
+        assert!(second.join().expect("join"));
+        let current = |i: usize| asked.lock().expect("lock")[i].contains("CURRENT");
+        assert_eq!([0, 1, 2, 3].map(current), [true, false, true, false]);
+        for kept in ["vault.kdbx.before-restore", "vault.kdbx.before-restore-2"] {
+            assert!(dir.path().join(kept).exists(), "{kept}");
+        }
+    }
+
+    /// A requester that leaves while `restored` waits for the log: nothing
+    /// is replaced, and `aborted` follows.
+    #[test]
+    fn a_restore_whose_requester_left_after_its_record_replaces_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        drop(vault_with(dir.path(), &["T"]));
+        let backup = backup_in(dir.path());
+        let before = std::fs::read(dir.path().join("vault.kdbx")).expect("vault");
+        let (stream, its_client) = UnixStream::pair().expect("pair");
+        let agent: Arc<std::sync::OnceLock<Weak<Agent>>> = Arc::default();
+        let holding = Arc::clone(&agent);
+        let ui = Restoring {
+            passwords: Mutex::new(["correct horse", "the backup's"].into()),
+            asked: Arc::default(),
+            approval: Arc::default(),
+            at: Mutex::new(Some((
+                1,
+                // The log is held from the last dialog on, until a record
+                // waits for it; the requester leaves then.
+                Box::new(move || {
+                    let agent = holding.get().and_then(Weak::upgrade).expect("agent");
+                    let (held, is_held) = std::sync::mpsc::channel();
+                    thread::spawn(move || {
+                        let log = agent.audit.hold();
+                        held.send(()).expect("held");
+                        a_record_waits(&agent);
+                        its_client
+                            .shutdown(std::net::Shutdown::Both)
+                            .expect("leave");
+                        drop(log);
+                    });
+                    is_held
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the log is held");
+                }),
+            ))),
+        };
+        let running = agent_in(dir.path(), &dir.path().join("broker"), Box::new(ui));
+        agent.set(Arc::downgrade(&running)).expect("once");
+        let failure = running
+            .restore(&requester(&stream), backup.to_str().expect("utf8"))
+            .expect_err("restored for a requester that left");
+        assert!(failure.unanswered, "{}", failure.message);
+        assert_eq!(
+            std::fs::read(dir.path().join("vault.kdbx")).expect("vault"),
+            before
+        );
+        assert_eq!(
+            outcomes(dir.path(), "restore"),
+            ["allowed_once", "restored", "aborted"]
+        );
+        assert!(!dir.path().join("vault.kdbx.before-restore").exists());
+    }
+
+    /// Each password dialog is measured, with the longest line that may come
+    /// first, before anything is asked: `NoDialogs` shows none.
+    #[test]
+    fn a_restore_whose_password_dialog_would_be_too_tall_asks_nothing() {
+        // The vault's path is shown whole in the current password's dialog,
+        // in the widest letters. Find the longest that fits there without
+        // that line: with it, it does not.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = vault_with(dir.path(), &["T"]);
+        let too_tall = |path: &Path, notice: Option<String>| {
+            crate::ui::prompt_too_tall(&Prompt {
+                title: String::new(),
+                headline: "Type the CURRENT master password of the vault.".into(),
+                explanation: "The backup's own master password is asked for next.".into(),
+                notice,
+                details: vec![
+                    ("Vault".into(), path.display().to_string()),
+                    ("Requested by (unverified)".into(), Peer::agent().describe()),
+                ],
+                field: String::new(),
+                confirm: String::new(),
+            })
+            .is_some()
+        };
+        let path_of = |n: usize| {
+            let long: Vec<String> = (0..n / 100).map(|_| "W".repeat(99)).collect();
+            dir.path()
+                .join(long.join("/"))
+                .join("v".repeat(1 + n % 100))
+        };
+        let longest = (100..4000)
+            .rev()
+            .map(path_of)
+            .find(|p| !too_tall(p, None))
+            .expect("a path that fits");
+        assert!(too_tall(&longest, Some(nothing_typed(UNLOCK_ATTEMPTS))));
+        let mut config = config_in(dir.path(), &dir.path().join("broker"));
+        config.vault = longest;
+        let agent = Agent::new(config, Box::new(NoDialogs));
+        agent.state().vault = Some(vault);
+        let failure = agent
+            .restore(&Peer::agent(), "/backup.kdbx")
+            .expect_err("a dialog too tall");
+        assert_eq!(failure.code, ErrorCode::InvalidRequest);
+        assert!(
+            failure.message.contains("a password dialog"),
+            "{}",
+            failure.message
+        );
+        // The backup's path, in the backup's dialog.
+        let agent = agent_in(dir.path(), &dir.path().join("broker"), Box::new(NoDialogs));
+        let backup = path_of(1400);
+        let failure = agent
+            .restore(&Peer::agent(), backup.to_str().expect("utf8"))
+            .expect_err("a dialog too tall");
+        assert!(
+            failure.message.contains("a password dialog"),
+            "{}",
+            failure.message
+        );
+        assert!(outcomes(dir.path(), "restore").is_empty());
     }
 
     #[test]

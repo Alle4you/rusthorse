@@ -35,6 +35,16 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   `continue` unless given); the explicit lock and command end always end
   grants. No automatic fallback to the real key; no remembered broker
   approvals.
+- **Restoring a backup**: `rusthorse restore BACKUP` and the manager's
+  **Import & backup → Restore a backup…**. The agent asks for your approval,
+  for the vault's current master password and for the one the backup was made
+  with, in its own dialogs, and only then puts the backup in the vault's
+  place, locks the vault and ends the broker's grants. The file it replaces is
+  kept as `vault.kdbx.before-restore` (or with a number: no copy is
+  replaced). Without a vault, or with the vault locked and its file moved
+  away, only the backup's password is asked for: the way out when the current
+  one is forgotten. The installation guide has the steps, also for another
+  computer, and when `vault.kdbx.bak` can undo the last save.
 - **Grants**: `grants [--json]`, with the approved origin and the base path
   in columns of their own, and `grants revoke ID|--all`. `status` reports
   the broker and live grant count; `doctor` checks the broker and the CA
@@ -276,16 +286,9 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
   guide, which now says not to answer an unlock dialog meanwhile) and
   editing notes in the manager (`rusthorse edit --notes` and KeePassXC
   change them). The manager's Edit form says so instead of announcing it.
-- **Restoring a backup is done by hand, by decision.** A backup is the
-  vault file as it was, encrypted with the master password it had then, so
-  restoring it is putting that file in the vault's place. The installation
-  guide gives the steps for another computer (put the backup where the vault
-  goes, `chmod 600`, unlock; no `init`) and for the same one (`rusthorse
-  lock`, keep the file as it is, put the backup in its place, unlock), with
-  the agent running, and when `vault.kdbx.bak` can undo the last save. The
-  restore through the agent that ADR 0007 planned will not be built; the
-  manager's Import & backup page now says how to restore instead of
-  announcing it.
+- **Protocol 13**: `restore`. A client of protocol 13 and an agent of
+  protocol 12, or the other way round, do not work together: the client
+  refuses at the version check (`rusthorse status` answers, with a warning).
 - **Protocol 11**: the entry kind `ssh-key`. Clients and agents of protocol
   10 refuse each other at the version check.
 - **Protocol 10**: `configure` and `status.settings` (the agent's settings).

@@ -214,8 +214,16 @@ read-only file system, container), remember that the command you approve is
 started by Rusthorse *outside* that sandbox, with your full access. The
 dialog says so in its opening text.
 
-When something looks wrong, click **Deny**. The command does not run, the AI
-gets exit status 125, and the denial is in `rusthorse audit`.
+A restore (`rusthorse restore`) replaces the whole vault, and the program
+that asks names the file. Deny one you did not start, and never type a
+master password that is not yours: see
+[the installation guide](installation.md#backups-and-restore).
+
+When something looks wrong, click **Deny**. Nothing is done, and the denial
+is in `rusthorse audit` (unless the log cannot be written, which refuses the
+request too, as an error). The AI gets exit status 125 from `rusthorse run`,
+whose command does not start, and 4 from the other commands, `restore`
+included.
 
 ## What this protects against — and what it does not
 

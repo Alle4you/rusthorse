@@ -388,47 +388,73 @@ password is now. After `rusthorse passwd`, older backups still open with
 the old password: make a new one, and if the old password leaked, delete
 the backups made with it.
 
-**Restoring is done by hand.** Restoring a backup is putting that file in
-the vault's place. Rusthorse has no restore command, and the agent does not
-restore: you copy the file, and at the next unlock the agent reads what is
-there.
+**To restore a backup**, name it:
+
+```sh
+rusthorse restore ~/Backups/rusthorse-2026-11-01.kdbx
+```
+
+or use the manager's **Import & backup → Restore a backup…**. The agent asks
+in its own dialogs: first for your approval, then for the vault's **current**
+master password, and then for the one the backup was made with. Only then
+does the backup take the vault's place. The vault is locked, and
+`rusthorse unlock` asks for the password the backup was made with. Everything
+changed since the backup is gone from the vault, the master password
+included.
+
+What you had is not deleted: the file that was the vault stays next to it as
+`vault.kdbx.before-restore` (`…-2`, `…-3` when there is one already; the
+answer names it), encrypted with the password it had. Delete it once you are
+sure. (If `vault.kdbx` was a symbolic link, the link is what is kept, and the
+vault is a file of its own from then on.) To go back to it, restore it as you would a backup. To get one entry
+back without losing what changed since, open the backup in KeePassXC
+instead, with its master password, and add the entry again with
+`rusthorse add`.
+
+Restore only a backup you made. Whoever made the file knows its master
+password and what is in it, so deny a restore that you did not start.
 
 On **another computer** (the first was lost or stolen), install Rusthorse
-and put the backup where the vault goes. No `rusthorse init`: the backup is
-the vault.
+and restore the backup. No `rusthorse init`: the backup is the vault. There
+is no vault yet, so only the backup's password is asked for.
 
 ```sh
-mkdir -p ~/.local/share/rusthorse
-cp /media/usb/rusthorse-2026-11-01.kdbx ~/.local/share/rusthorse/vault.kdbx
-chmod 600 ~/.local/share/rusthorse/vault.kdbx
+rusthorse restore /media/usb/rusthorse-2026-11-01.kdbx
 rusthorse unlock && rusthorse list
 ```
 
-On the **same computer** (an entry was deleted or changed by mistake), lock
-the vault, keep the file as it is, put the backup in its place and unlock:
+If you **forgot the current master password** and know a backup's, the
+restore stops at the current one, on purpose. Lock the vault, move its file
+elsewhere, and restore. The `mv` names the default path: if `rusthorse
+status` shows another one, use that.
 
 ```sh
-rusthorse lock
-cp ~/.local/share/rusthorse/vault.kdbx ~/.local/share/rusthorse/vault.kdbx.before-restore
-cp ~/Backups/rusthorse-2026-11-01.kdbx ~/.local/share/rusthorse/vault.kdbx
-rusthorse unlock && rusthorse list
+rusthorse lock &&
+  old=$(mktemp -d ~/vault-forgotten.XXXXXX) &&
+  mv ~/.local/share/rusthorse/vault.kdbx "$old"/ &&
+  rusthorse restore ~/Backups/rusthorse-2026-11-01.kdbx
 ```
 
-`rusthorse lock` makes the agent drop the vault it had open; at the next
-unlock it reads the file again. Until the copy is done, do not answer an
-unlock dialog: another program may ask for the vault meanwhile, and the
-agent would open the file as it is at that moment. If that happened, lock
-again after the copy. Everything changed since the backup is gone from the
-vault, the master password included: `unlock` asks for the one the backup
-was made with. The second line keeps what you had; delete
-`vault.kdbx.before-restore` once you are sure. To get one entry back
-without losing what changed since, open the backup in KeePassXC instead,
-with its master password, and add the entry again with `rusthorse add`.
+The new directory, named `vault-forgotten.` and six characters, keeps the
+file from replacing one you moved away before.
+
+Lock first: while the vault is unlocked, moving the file is not enough, and
+the agent still asks for the current password. The same steps serve when the
+restore says that the vault file is damaged (a damaged KDBX 3 file can say
+"wrong password" instead). If it says that it
+cannot tell what is at the vault's path, the file or a directory on the way
+cannot be opened or read (its permissions, a link that leads nowhere):
+correct that first.
+
+A backup is an ordinary file, so putting it in the vault's place by hand,
+with the vault locked, still works too; then nothing keeps the old file
+unless you do.
 
 `vault.kdbx.bak`, next to the vault, only holds the version before the last
 save and is replaced on every save — it is not a backup. After a save that
 succeeded it can undo that save: if the mistake was the last thing that
-changed the vault, put `vault.kdbx.bak` in the vault's place the same way.
+changed the vault, restore it: `rusthorse restore
+~/.local/share/rusthorse/vault.kdbx.bak`.
 Look before you rely on it: there is none before the vault's first change
 or after `rusthorse passwd` (which deletes it, and says so if it cannot),
 and after a save that failed it may not be the version you want.

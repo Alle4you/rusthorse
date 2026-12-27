@@ -13,6 +13,8 @@
 //! Module map:
 //!
 //! - [`vault`]: reading and writing the KDBX4 file.
+//! - `restore`: the files of a restore: what is at the vault's path, the
+//!   backup, and putting one in the place of the other.
 //! - [`agent`]: the server side; policy, approvals, spawning approved commands.
 //! - [`client`]: the client side of the socket protocol.
 //! - [`protocol`]: request/response types and framing (including fd passing).
@@ -65,6 +67,7 @@ pub mod paths;
 pub mod peer;
 pub mod protocol;
 pub mod redact;
+mod restore;
 pub mod session_lock;
 pub mod settings;
 mod supervise;

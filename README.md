@@ -243,6 +243,7 @@ requester is an AI.
 | `grants`, `grants revoke ID` | List the broker's grants (never a token), end one or all | — |
 | `reveal NAME [--notes]` | Print a value or the notes (for humans; avoid in automation) | yes, each time |
 | `backup DEST` | Copy the encrypted vault and verify the copy opens | — |
+| `restore BACKUP` | Put a backup in the vault's place; the file it replaces is kept | yes, then the current master password and the backup's |
 | `open NAME` | Open the entry's URL (access link) in the browser | — |
 | `passwd` | Change the master password | the dialogs themselves |
 | `generate` | Print a random value (nothing stored) | — |

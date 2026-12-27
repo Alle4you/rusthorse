@@ -176,7 +176,7 @@ impl KdfParams {
 
 /// What the file looked like when it was loaded, to detect outside changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     dev: u64,
     ino: u64,
     len: u64,
@@ -185,7 +185,7 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(meta: &fs::Metadata) -> Self {
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -384,6 +384,14 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+/// What the library says of a file it did not open.
+fn open_error(e: DatabaseOpenError) -> VaultError {
+    match e {
+        DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey) => VaultError::WrongPassword,
+        other => VaultError::Open(other),
+    }
+}
+
 impl Vault {
     /// Create a new, empty vault file. Fails if `path` already exists —
     /// also when another program creates it while this one is being written:
@@ -429,7 +437,12 @@ impl Vault {
         }
         let mut db = Database::with_config(kdf.database_config());
         db.root_mut().name = "Rusthorse".to_string();
-        Ok(Vault {
+        Ok(Self::of(db, path, password))
+    }
+
+    /// The vault that `db` is, not (yet) read from a file.
+    fn of(db: Database, path: &Path, password: SecretString) -> Vault {
+        Vault {
             db,
             path: path.to_path_buf(),
             password,
@@ -448,7 +461,7 @@ impl Vault {
             fail_dir_sync: false,
             #[cfg(test)]
             at: Vec::new(),
-        })
+        }
     }
 
     /// Open and decrypt an existing vault.
@@ -514,30 +527,30 @@ impl Vault {
             ),
             None => Database::open(&mut file, database_key),
         };
-        let db = opened.map_err(|e| match e {
-            DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey) => VaultError::WrongPassword,
-            other => VaultError::Open(other),
-        })?;
         Ok(Vault {
-            db,
-            path: path.to_path_buf(),
-            password,
             fingerprint: Some(fingerprint),
             content_key: key.cloned(),
             content: hasher.map(ContentHasher::finish),
-            discard_backup: false,
-            cleanup_error: None,
-            #[cfg(test)]
-            before_rename: None,
-            #[cfg(test)]
-            before_verify: None,
-            #[cfg(test)]
-            fail_cleanup: false,
-            #[cfg(test)]
-            fail_dir_sync: false,
-            #[cfg(test)]
-            at: Vec::new(),
+            ..Self::of(opened.map_err(open_error)?, path, password)
         })
+    }
+
+    /// Decrypt `bytes`, those of a vault file, with `password`, to check
+    /// that they open with it. Returns the number of entries in it.
+    ///
+    /// A KDBX 3 file is decrypted before anything tells whether the password
+    /// is right, and a wrong one mostly shows as a decryption that fails: for
+    /// those, that is a wrong password too. (A damaged one can then be taken
+    /// for a wrong password; the format does not tell them apart.)
+    pub(crate) fn check_bytes(bytes: &[u8], password: SecretString) -> Result<usize, VaultError> {
+        let key = DatabaseKey::new().with_password(&password);
+        // The major version comes after the signature and the minor one.
+        let before_4 = matches!(bytes.get(10..12), Some(&[0..=3, 0]));
+        let db = Database::parse(bytes, key).map_err(|e| match e {
+            DatabaseOpenError::Cryptography(_) if before_4 => VaultError::WrongPassword,
+            e => open_error(e),
+        })?;
+        Ok(Self::of(db, Path::new(""), password).entries().len())
     }
 
     /// The vault file path.

@@ -10,9 +10,10 @@
   ([ADR 0009](0009-lock-on-screen-lock-and-suspend.md)); listing and
   revoking remembered approvals was dropped on 2026-11-19 (section 4). Of
   M3, the import windows
-  ([ADR 0012](0012-import-read-by-the-agent.md)); restoration was dropped on
-  2026-11-10 (section 5) and the KeePassXC handoff on 2026-11-19 (section
-  6). Nothing of this ADR is left to build.
+  ([ADR 0012](0012-import-read-by-the-agent.md)) and restoration, dropped on
+  2026-11-10 and built on 2026-12-26 (section 5 and the last amendment); the
+  KeePassXC handoff was dropped on 2026-11-19 (section 6). Nothing of this
+  ADR is left to build.
 - Date: 2026-11-01
 - Amended: 2026-11-01 — Copy of a value (section 2), at the maintainer's
   request: without it, long random keys had to be retyped. A first design
@@ -27,7 +28,8 @@
   plan by Codex and the maintainer's choices: changes apply at once, need an
   unlocked vault, and the bounds are fixed; `reload_config` is dropped.
 - Amended: 2026-11-10 — Restoration (section 5), at the maintainer's
-  decision: there is no `restore` operation, in the agent or in the manager.
+  decision: there is no `restore` operation, in the agent or in the manager
+  (superseded 2026-12-26: see the last item).
   A backup is the vault file as it was, so restoring it is putting that file
   in the vault's place, which the human does by hand; the agent reads what is
   there at the next unlock. A restore through the agent had been designed
@@ -63,6 +65,10 @@
   ([ADR 0014](0014-no-remembered-approvals.md)): the `remember` setting of
   section 3 and the page and count of section 4 are gone, and a `remember`
   key in the settings file is ignored.
+- Amended: 2026-12-26 — Restoration, at the maintainer's decision: `restore`
+  is built, in the agent, the CLI and the manager; see the
+  [amendment](#amendment-2026-12-26-restoring-a-backup-through-the-agent) at
+  the end.
 
 ## Context
 
@@ -372,7 +378,10 @@ Do not claim restore is implemented; M1 links to the existing manual procedure.
 (Superseded 2026-11-10: no `restore` operation will be built. Restoring a
 backup stays the manual procedure, which the manager's page and the
 [installation guide](../installation.md#backups-and-restore) describe; see
-the amendment of that date above.)
+the amendment of that date above.) (Superseded again 2026-12-26: `restore`
+is built; see the
+[amendment](#amendment-2026-12-26-restoring-a-backup-through-the-agent) at
+the end.)
 
 ### 6. Screen lock, suspend and KeePassXC (M2/M3)
 
@@ -459,4 +468,48 @@ this ADR was accepted on 2026-11-09. Listing and revoking remembered
 approvals, restoration and the KeePassXC handoff are still not built.
 On 2026-11-10 restoration through the agent was dropped: section 5.
 On 2026-11-19 the listing and revoking of remembered approvals and the
-KeePassXC handoff were dropped too: sections 4 and 6.)
+KeePassXC handoff were dropped too: sections 4 and 6. On 2026-12-26
+restoration through the agent was built after all: see the amendment below.)
+
+## Amendment 2026-12-26: restoring a backup through the agent
+
+The maintainer reversed the decision of 2026-11-10 and asked for a restore
+through the agent (issues #1 and #4): `restore` in protocol 13,
+`rusthorse restore BACKUP`, and **Restore a backup…** on the manager's Import
+& backup page. The objections of that date stand as things to answer, not as
+reasons against it: any program can send a request that replaces the whole
+vault, and it names a file for the agent to open.
+
+What answers them, at the maintainer's decisions of 2026-12-01:
+
+- **The current master password is asked for, before the backup's**, whenever
+  there is a vault to protect. Without that, a program could hand over a
+  vault of its own, with a password it knows, and one wrong Allow would put
+  it in place: the next secrets would go into a file it can read. Locked, the
+  password must open the file that is there; unlocked, it is compared with
+  the one in memory, whatever is at the path.
+- **What cannot be read is not "no vault".** A program that can only read the
+  vault's file can make opening it fail for a while (a lease), and one that
+  owns it can take away its permissions. Such a failure refuses the restore
+  before any dialog, instead of leaving out the current password.
+- **A lock does not open a way around it.** Any client can lock without an
+  approval. A restore that began with the vault unlocked stops if a lock came
+  before the password was checked.
+- **The backup is read only after the current password**, so a requester does
+  not learn from the answer what is in a path, and the agent does not parse
+  the file for one who cannot restore it.
+- **Nothing is deleted.** The file replaced is kept under a name of its own.
+
+A forgotten current password therefore stops a restore. The way around it is
+by hand, on purpose: lock, move the vault's file elsewhere, restore; the
+[installation guide](../installation.md#backups-and-restore) has the steps.
+What remains is that a program that can write the vault's directory can take
+the same steps, and then the approval, with its warning, and the backup's
+password are all that a restore asks for
+([threat model L9](../threat-model.md#l9--dialog-information-can-mislead)).
+Such a program could replace the file without asking the agent at all.
+
+Section 5 differs in three points: the current file kept is not verified to
+open (it may be kept because it does not), a KDBX 3 file is refused, since
+Rusthorse could not save it, and no catalogue of backups exists. The manager
+sends the path and never opens the file.

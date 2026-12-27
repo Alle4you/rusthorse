@@ -4,7 +4,7 @@ This is the protocol between clients and the Rusthorse agent. The `rusthorse`
 CLI is the reference client; this document is for anyone writing another one
 (a GUI, an editor plugin, a browser bridge).
 
-Protocol version: **12** (`PROTOCOL_VERSION` in
+Protocol version: **13** (`PROTOCOL_VERSION` in
 [`src/protocol.rs`](../src/protocol.rs)).
 
 | Version | Changes |
@@ -21,6 +21,7 @@ Protocol version: **12** (`PROTOCOL_VERSION` in
 | 10 | The agent's settings ([ADR 0007, section 3](adr/0007-visual-manager.md#3-persistent-agent-configuration-m2)): `configure` (see [Configure](#configure)) and `status.settings` (optional). For `configure`, every error other than `outcome_unknown` also means that the settings file was not replaced and no setting changed. |
 | 11 | The entry kind `ssh-key` ([ADR 0008, amended](adr/0008-entry-kinds.md#amendment-2026-11-10-the-kind-ssh-key)): a new value of `kind` (see [Entry kinds](#entry-kinds)). An agent of version 10 does not know it and a client of version 10 cannot read an entry that has it, so the version changed. |
 | 12 | Approvals are never remembered ([ADR 0014](adr/0014-no-remembered-approvals.md)): `status.remembered_approvals`, `remember_secs` in `status.settings` and `remember_secs` in `configure` are gone. An agent of version 12 refuses a `configure` that names it, as any unknown field. |
+| 13 | Restoring a backup ([ADR 0007, amended](adr/0007-visual-manager.md#amendment-2026-12-26-restoring-a-backup-through-the-agent)): `restore` (see [Restore](#restore)). An agent of version 12 does not know it. `vault_changed` is also an answer to it, about the file at the vault's path. |
 
 Clients should send `status` first and refuse to continue when
 `protocol_version` differs from theirs (the `rusthorse` CLI does). Versions
@@ -123,28 +124,29 @@ data frame:     | 1 | length: 31 bits | channel: 1 byte | data: length-1 bytes |
   not shown, and no later dialog of the request is shown. After the
   dialogs, for every request (a `run` too), the last check of the
   requester before an effect comes after every wait the agent makes on the
-  way to it for a dialog's turn, for the lock of its state (which a save
-  or a backup holds for a while), for an audit record, for brokers to end
+  way to it for a dialog's turn, for the lock of its state (which a save,
+  a restore or a backup holds for a while), for an audit record, for brokers to end
   or to start, and for a read from outside (the keyring, a file). The
   registry of grants has a lock of its own, held only for short work in
   memory (on the grants and their counters, reading the clocks, writing a
   new broker's install without waiting); a wait for it is not followed by
   a check. What remains unguarded is a departure during the effect. The
   effects so checked: the vault file or the settings file written, a
-  backup written, a value read for the answer, the vault an unlock opened
+  backup written, a backup read or put in the vault's place, a value read
+  for the answer, the vault an unlock opened
   put in use, a vault created and then put in use, an import's values
   read, a `.env` file or the keyring read, and a keyring listing kept for
   the program that asked. A `backup`, which shows no dialog of its own
   (only the unlock it may need), is checked too. A cancelled request does
   nothing more, is recorded as `requester_gone` or `aborted`, and gets no
   answer, also when that record cannot be written. An unlock, a password
-  change and the creation of a vault write their record — `unlocked`,
-  `changed`, `created` — before they act, and are checked right before
+  change, the creation of a vault and a restore write their record —
+  `unlocked`, `changed`, `created`, `restored` — before they act, and are checked right before
   that record and again right before they act: only a requester that
   leaves between those two checks leaves that record, followed by
   `aborted`, and nothing is done: the vault stays locked, the password
-  unchanged, no vault is created. Between them the record waits for the
-  audit log and is written, and, for an unlock and a password change, the
+  unchanged, no vault is created, none is replaced. Between them the record waits for the
+  audit log and is written, and, for an unlock, a password change and a restore, the
   agent then waits for the lock of its state, under which the second
   check is made; for a vault's creation nothing else. When `aborted`
   cannot be written, that earlier record stands alone. A requester that
@@ -158,8 +160,8 @@ data frame:     | 1 | length: 31 bits | channel: 1 byte | data: length-1 bytes |
   given as the requester left postpones the idle lock (`allowed_once`,
   then `aborted`), except that of `configure`, which is not a use of the
   vault. A close
-  during an effect comes too late: the save, the backup or the creation of
-  a vault is carried out, and names or a listing are put in an answer
+  during an effect comes too late: the save, the backup, the restore or the
+  creation of a vault is carried out, and names or a listing are put in an answer
   nobody reads — but a vault whose requester left while it was created is
   not put in use: it stays locked, its `created` followed by an `aborted`
   that says so. A connection that another process still holds open is not
@@ -201,6 +203,7 @@ Every request is an object with a `type` field.
 | `reveal` | `name`, `notes` (bool, optional), `purpose` (optional, see [Reveal](#reveal)) | `secret` |
 | `change_password` | — | `ok` |
 | `backup` | `path` (absolute, must not exist) | `ok` |
+| `restore` | `path` (absolute; see [Restore](#restore)) | `ok` |
 | `run` | see [Run](#run) | `exited` |
 | `broker_run_v2` | Run fields plus non-empty `brokered` and `limits` (see [below](#broker-requests-protocol-9)) | `exited` |
 | `grants` | — | `grants` |
@@ -592,7 +595,7 @@ a removed grant disappears; the manager may retain an ended row locally.
 ```json
 {
   "type": "status",
-  "protocol_version": 12,
+  "protocol_version": 13,
   "agent_version": "0.1.0",
   "vault": "/home/me/.local/share/rusthorse/vault.kdbx",
   "vault_exists": true,
@@ -697,21 +700,67 @@ a broker profile, is listed in `other_fields` like any custom field. The
 agent never reads or interprets it, and keeps it as it is, also when the
 entry is replaced (`add` or `import` with `replace`).
 
+### Restore
+
+`restore` puts a backup — any KDBX 4 file at `path` — in the vault's place.
+The client sends the path and nothing else: the agent reads the file, asks
+for the approval and the passwords in its own dialogs, and neither password
+is in any message. The vault may be locked, unlocked or missing, and the
+request never asks to unlock it.
+
+One restore runs at a time, and none while another dialog is open. What is
+at the vault's path is read once, before anything is asked:
+
+| At the vault's path | Vault locked | Vault unlocked |
+|---|---|---|
+| A file that begins as a KeePass file (KDBX, any version) | approval, current master password (it must open the bytes read), backup's password | approval, current master password (checked against the vault in memory), backup's password |
+| Nothing | approval, backup's password | approval with a warning, current master password (in memory), backup's password |
+| Something else: not KDBX, not a regular file, or over 128 MiB | approval with a warning, backup's password | approval with a warning, current master password (in memory), backup's password |
+| Something the agent cannot examine, open or read | refused (`invalid_request`) | refused (`invalid_request`) |
+
+A refusal of the last row, and of a dialog too long to show, comes before
+any dialog. The backup is opened only after the approval and, where it is
+asked for, the right current password; so what the errors say of that file —
+that it does not exist, that it is not a backup — is not told before. A
+restore that began with the vault unlocked stops with `locked` if the vault
+was locked before the current password was checked, also if it was unlocked
+again: it does not turn to the file instead. (If the dialog open at that
+moment is cancelled or not answered, the restore stops for that, with
+`cancelled`.)
+
+The bytes that the backup's password opened are written to a new file next
+to the vault (mode `0600`) and take its place in one step. What was there is
+kept in the same directory as `vault.kdbx.before-restore` (the vault's own
+name, then `-2`, `-3`… when that name is taken); no file is replaced by it.
+The vault is then locked and every grant ends (`vault_changed`). The answer
+names the file kept.
+
+| Failure | `code` |
+|---|---|
+| Denied, or not answered | `denied` |
+| A password dialog cancelled or not answered, or nothing typed three times | `cancelled` |
+| Three wrong passwords, or fewer and empty answers (a KDBX 3 file at the vault's path that is damaged can also answer this: that format does not tell the two apart) | `unlock_failed` |
+| The vault was locked before the current password was checked | `locked` |
+| The file at the vault's path changed, appeared or went since it was read | `vault_changed` |
+| `path` is not absolute, or not a KDBX 4 file that opens; the vault's file begins as a KeePass file and is damaged; the vault's path does not end with a file name; no name is free to keep the current file under | `invalid_request` |
+| The new file cannot be written or put in place; the audit log cannot be written | `internal` |
+| The backup is in place, and its directory could not be synced; or a directory that was at the vault's path was moved aside and could not go back when something else took its place | `outcome_unknown` |
+
 ## Errors
 
 | `code` | Meaning |
 |---|---|
 | `denied` | The human denied the request, an approval dialog was not answered in time, or too many requests were waiting. |
-| `cancelled` | The human cancelled a password or value dialog, or did not answer it in time. |
-| `locked` | The vault was locked or changed while the request was waiting; try again. |
-| `unlock_failed` | No answer gave the right master password. An unlock asks up to three times, and an empty answer uses one of them (when nothing was ever typed the error is `cancelled`); `change_password` asks for the current password once. |
+| `cancelled` | The human cancelled a password or value dialog, or did not answer it in time; for `restore`, also when nothing was ever typed for one of its passwords. |
+| `locked` | The vault was locked or changed while the request was waiting; try again. For `restore`: it was unlocked when the restore began and was locked before its current master password was checked. |
+| `unlock_failed` | No answer gave the right master password. An unlock asks up to three times, and an empty answer uses one of them (when nothing was ever typed the error is `cancelled`); `change_password` asks for the current password once. `restore` asks up to three times for each of its passwords, in the same way. |
 | `vault_missing` | There is no vault file yet. |
-| `vault_changed` | Another program changed the vault file since it was unlocked. |
+| `vault_changed` | Another program changed the vault file since it was unlocked; for `restore`, since the restore began. |
 | `not_found` | No such entry, the entry has no value, or no such grant. |
 | `already_exists` | An entry with that name exists (use `replace`); for `create_vault`, the vault file exists. |
 | `ambiguous` | Several entries match; use a `Group/Name` path. |
 | `invalid_request` | Malformed or disallowed request (bad name, missing fds, details too long, program replaced after approval, …). |
-| `outcome_unknown` | The request may have taken effect, but the agent cannot confirm it: a `run` command started but its result could not be determined, or a change was written to the vault file but the file's directory could not be synced, so it may not survive a crash (the vault is then locked; unlocking reads what the file holds). Do not simply retry. |
+| `outcome_unknown` | The request may have taken effect, but the agent cannot confirm it: a `run` command started but its result could not be determined, or a change was written to the vault file but the file's directory could not be synced, so it may not survive a crash (the vault is then locked; unlocking reads what the file holds). A `restore` answers it when the backup is in the vault's place and that sync failed, or when a directory that was at the vault's path was moved aside, the backup could not take its place and the directory could not go back; the vault is locked in both cases. Do not simply retry. |
 | `internal` | Anything else, including an unwritable audit log or a save that failed before the file was replaced (after which the vault is locked). |
 
 **Every error other than `outcome_unknown` means that the vault file was not
@@ -719,8 +768,8 @@ changed and no command was started.** (The audit log may record the attempt,
 the vault may have been locked, and a `backup` whose copy does not verify
 leaves that copy, which the message names.) A client that sends a request with
 effects — `create_vault`, `add`, `import`, `import_from`, `edit`, `remove`,
-`change_password`, `backup`, `run`, `broker_run_v2`, `configure` — and gets
-no answer, or one it cannot parse, must likewise treat the outcome as
+`change_password`, `backup`, `restore`, `run`, `broker_run_v2`, `configure` —
+and gets no answer, or one it cannot parse, must likewise treat the outcome as
 unknown. For `configure`, an error other than `outcome_unknown` also means
 that the settings file was not replaced and no setting changed; after
 `outcome_unknown`, or no answer, the change may be in effect.
@@ -749,6 +798,11 @@ grants may have been revoked even when a later audit write fails.
 - Removing or changing the meaning of a field or of an error code —
   including what an error guarantees about the request's effects — or
   changing framing, bumps `PROTOCOL_VERSION`.
+- Protocol 13 added `restore`. A client of protocol 13 refuses an agent of
+  protocol 12 at its version check, except `rusthorse status`, which warns
+  and shows what it knows, and a client of protocol 12 does the same with an
+  agent of protocol 13. An agent of protocol 12 refuses `restore`, which it
+  does not know.
 - Protocol 12 removed `status.remembered_approvals` and `remember_secs`. A
   client of protocol 12 refuses an agent of protocol 11 at its version
   check, except `rusthorse status`, which warns and shows what it knows. A
@@ -773,7 +827,7 @@ grants may have been revoked even when a later audit write fails.
 
 ## Visual manager client
 
-`rusthorse-manager` uses the version-12 requests above, with the same approvals
+`rusthorse-manager` uses the version-13 requests above, with the same approvals
 as the CLI. It targets entries by UUID, sends `reveal` with purpose `show` or
 `copy` for its Show and Copy actions, sends `create_vault` when there is no
 vault yet, imports with `keyring_items`, `dotenv_names` and `import_from`, and
@@ -781,9 +835,8 @@ never sends a master password or a value it read. See
 [ADR 0007](adr/0007-visual-manager.md). Its Grants page uses `grants` and
 `revoke_grant`; its Settings page shows `status.settings` and sends
 `configure`, only while the vault is unlocked; its History page reads the
-audit log at `status.audit_log` and sends no request of its own. There is
-no restore request, and none is planned: a backup is restored by hand
-([installation](installation.md#backups-and-restore)).
+audit log at `status.audit_log` and sends no request of its own. For
+**Restore a backup…** it sends `restore` with the path alone.
 It sends no broker run itself: its command
 templates for `rusthorse run --broker` are text for the human to fill in
 and run.

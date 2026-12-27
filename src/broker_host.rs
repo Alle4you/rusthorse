@@ -1881,6 +1881,18 @@ impl RunGrants {
         Ok(())
     }
 
+    /// Make the run's grants active without brokers, with this choice for
+    /// the automatic locks.
+    #[cfg(test)]
+    pub(crate) fn make_active_for_a_test(&self, locks: AutomaticLocks) {
+        let mut inner = self.registry.inner();
+        for id in &self.ids {
+            let grant = inner.grants.get_mut(id).expect("entered");
+            grant.state = State::Active;
+            grant.limits.automatic_locks = locks;
+        }
+    }
+
     /// The command is over: end the grants not ended yet for `reason`, stop
     /// their brokers (each exits once its channel ends; its group is killed
     /// if it is still there [`EXIT_KILL_DELAY`] later), and release the

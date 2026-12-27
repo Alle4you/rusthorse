@@ -37,8 +37,9 @@ version. Each command also has `--help`, for example `rusthorse run --help`.
   call times out, while its dialog is open, the agent takes the dialog down
   and does nothing.
 - Do not start, stop, restart or reconfigure the agent (`rusthorse agent`,
-  `systemctl --user … rusthorse-agent`), and do not change the master
-  password. Ask the human instead.
+  `systemctl --user … rusthorse-agent`), do not change the master
+  password, and do not restore a backup: that replaces the whole vault. Ask
+  the human instead.
 - You never need `rusthorse unlock`. When a request needs the vault and it is
   locked, the agent asks the human for the master password, so the request
   may take a moment.

@@ -29,7 +29,7 @@ terminal; `rusthorse --help` ends by pointing AI agents to
 | `1` | Error (agent not running, entry not found, invalid input, …). |
 | `2` | Invalid command line. |
 | `4` | You denied the request, cancelled a dialog, or a dialog timed out. |
-| `124` | The outcome is unknown: the request was sent but no usable answer came back, or the agent could not confirm that it took effect (it could not determine the result of a command it had started, or could not sync a change to disk). For `run`, the command may or may not have run; for a change (`add`, `edit`, `remove`, `import`, `passwd`, `backup`), check with `rusthorse list` or `show` before repeating it. Commands that change no file and start no command (listings, `show`, `status`, `reveal`, `unlock`, `lock`, `grants`, `grants revoke`) exit with 1 instead. |
+| `124` | The outcome is unknown: the request was sent but no usable answer came back, or the agent could not confirm that it took effect (it could not determine the result of a command it had started, or could not sync a change to disk). For `run`, the command may or may not have run; for a change (`add`, `edit`, `remove`, `import`, `passwd`, `backup`, `restore`), check with `rusthorse list` or `show` before repeating it. Commands that change no file and start no command (listings, `show`, `status`, `reveal`, `unlock`, `lock`, `grants`, `grants revoke`) exit with 1 instead. |
 | `125` | `run` only: Rusthorse failed or the request was denied; the command did not run. With `--broker`, also when a grant could not be served (an invalid destination or limit included): there is no fallback to the entry's value. |
 | other | `run` only: the command's own exit status (`128 + N` if killed by signal `N`; 141, without a message, when `rusthorse run` could not write the command's output — see [`run`](#rusthorse-run)). |
 
@@ -837,9 +837,46 @@ rusthorse backup DEST
 
 Copies the encrypted vault file to `DEST` (which must not exist; mode `0600`)
 and then decrypts the copy with the current master password to prove it
-opens. There is no restore command: a backup is restored by hand, by
-putting the file in the vault's place; see
-[installation.md](installation.md#backups-and-restore).
+opens. [`rusthorse restore`](#rusthorse-restore) puts it back.
+
+## `rusthorse restore`
+
+```
+rusthorse restore BACKUP
+```
+
+Puts `BACKUP`, a KDBX 4 file such as `rusthorse backup` writes, in the
+vault's place. The agent reads the file (a relative path is taken from the
+current directory) and asks, in its own dialogs:
+
+1. your approval, which shows the backup, the vault and the name under which
+   the current file is kept;
+2. the vault's **current** master password, up to three times. It is asked
+   for whenever the vault is unlocked, and, with the vault locked, when there
+   is a KeePass file at its path;
+3. the master password the backup was made with, up to three times.
+
+The backup is not read before the second step is done. It then becomes the
+vault in one step (mode `0600`), the vault is locked, every grant of the
+broker ends, and `rusthorse unlock` asks for the backup's password. The file
+that was there is kept next to it as `vault.kdbx.before-restore`, or with
+`-2`, `-3`… when that name is taken; no earlier copy is replaced.
+
+With the vault locked and no file at its path, only the backup's password is
+asked for. The same goes, with a warning in the approval, when what is there
+is not a vault. When the agent cannot tell what is there (the file or its
+directory cannot be opened or read), it refuses before asking anything. If
+the vault is unlocked and is locked before the current password is checked,
+the restore stops.
+
+Denied, cancelled, not answered, a wrong password or an error other than an
+unknown outcome: the vault's file is not changed, and the restore does not
+lock an unlocked vault. Exit status: 0; 4 when a dialog was denied, cancelled
+or not answered; 124 when the outcome is unknown: the backup is in place but
+its directory could not be synced, a directory that was at the vault's path
+was moved aside and could not go back (the message says where it is; the
+vault is locked in both cases), or no answer came; 1 for everything else, wrong passwords included. For a forgotten master password
+see [installation.md](installation.md#backups-and-restore).
 
 ## `rusthorse open`
 

@@ -8,7 +8,7 @@ using a credential it never sees. It assumes you have followed
 
 ```console
 $ rusthorse doctor
-  ok    rusthorse 0.1.0 (protocol 12)
+  ok    rusthorse 0.1.0 (protocol 13)
   ok    agent 0.1.0 is running (locked)
   ok    the agent runs the same program file as this rusthorse (/usr/bin/rusthorse)
   ok    dialogs: rusthorse-dialog 0.1.0 (/usr/bin/rusthorse-dialog)
@@ -153,7 +153,7 @@ explains the rest.
 | Rotate a credential | `rusthorse edit NAME --generate` (then update it at the provider) |
 | Edit in KeePassXC | `rusthorse lock` first, then open the vault file in KeePassXC |
 | Back up | `rusthorse backup DEST` (copies the encrypted vault and checks that the copy opens) |
-| Restore a backup | By hand: put the backup file in the vault's place and unlock with the password it was made with ([the steps](installation.md#backups-and-restore)) |
+| Restore a backup | `rusthorse restore BACKUP` (asks for the vault's current master password and for the one the backup was made with; keeps the file it replaces; [more](installation.md#backups-and-restore)) |
 
 ## Visual entry management
 

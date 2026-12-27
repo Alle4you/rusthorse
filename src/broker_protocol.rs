@@ -571,7 +571,8 @@ pub enum EndReason {
     EntryChanged,
     /// The vault file was changed by another program while the vault was
     /// locked, as the agent found when it was unlocked again (the unlock
-    /// barrier): every grant that survived the lock ends.
+    /// barrier): every grant that survived the lock ends. Also: a restore put
+    /// a backup in its place, which ends every grant.
     VaultChanged,
     /// Its maximum lifetime passed.
     Expired,

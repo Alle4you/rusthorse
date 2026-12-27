@@ -351,6 +351,7 @@ updates it without revoking unrelated grants.
 | `add --generate` | yes | approval (the agent generates the value) |
 | `change_password` | yes | current and new password dialogs |
 | `backup` | yes | none — the copy is as protected as the vault; audited |
+| `restore` | no | approval, then the vault's current master password (when it is unlocked, or a KeePass file is at its path) and the backup's |
 | `import` (values from the client) | yes | one approval for the batch |
 | `keyring_items`, `dotenv_names` | no | approval (the requester learns labels, attributes or names) |
 | `import_from` (values read by the agent) | yes | one approval for the batch, naming the source |
@@ -374,11 +375,16 @@ names.
 ### Vault generation
 
 The agent keeps a *generation* counter, incremented on every unlock, lock and
-saved change. Every approval-gated request records the generation before it
+saved change. Every approved request that uses the unlocked vault or changes
+it or the settings, except `restore`, records the generation before it
 asks the human and acts only if it is unchanged afterwards — checked under the
 same lock that reads the values or applies the change — so a lock, edit or
 removal that happens while a dialog is open cancels the request instead of
-acting on stale information. An unlock records the generation before showing
+acting on stale information. `restore` has a rule of its own, since it also
+works on a locked vault and replaces the file whole: if the vault was unlocked
+when it began, any lock before the current master password has been checked
+stops it, and a later one does not; right before the replacement it checks
+that the file at the vault's path is still the one it examined. An unlock records the generation before showing
 the password dialog and is cancelled if a `lock` arrived meanwhile.
 
 ### Every use is asked
@@ -542,12 +548,59 @@ answers `outcome_unknown` (the change may not survive a crash) rather than
 file then holds. After a password change, the old-password `vault.kdbx.bak`
 is deleted only once a save has completed.
 
-The directories that saves and backups sync — the vault's, after the
-rename and after the old-password copy is deleted; the one that holds each
-directory made for a new vault; a backup's — are opened as directories
+### Restoring a backup
+
+`restore` ([`src/restore.rs`](../src/restore.rs), and `Agent::restore`)
+replaces the vault's file with a backup the requester names. It holds the
+dialog lock from start to end, so no unlock, creation of a vault or second
+restore runs meanwhile; a lock can. In order:
+
+1. It notes whether the vault is unlocked and the count of locks so far, and
+   reads what is at the vault's path (`Current::examine`): nothing, a vault
+   (it begins as a KDBX file, of any version), or something that is not one
+   (not KDBX, not a regular file, over 128 MiB). What it cannot examine, open
+   or read is none of these, and refuses the restore: a program can cause
+   that for a vault that is there. The file is opened as one to unlock is,
+   without waiting.
+2. Every dialog the restore may show is measured with its longest line; one
+   that does not fit refuses it.
+3. The approval. It names the backup, the vault and the name under which the
+   current file is kept, and warns when the vault is unlocked but its file is
+   missing or not a vault, when a file there is not a vault, and when live
+   grants would end.
+4. The current master password, up to three times. With the vault unlocked,
+   it is compared with the one in memory, whatever is at the path, and only
+   while no lock came since step 1: an unlocked vault that was locked, even
+   if it was unlocked again, stops the restore and is never replaced by a
+   check of the file. With it locked, it must open the bytes read in step 1;
+   if those are no vault, it is not asked for.
+5. Only now the backup is read, whole, and must be KDBX 4; its password, up
+   to three times, must open those bytes.
+6. The same bytes go to a private temporary file next to the vault, `fsync`ed.
+   Missing directories are made as for a new vault; the mode of one that
+   exists is not changed.
+7. `restored` is recorded; if it cannot be, the restore stops.
+8. Under the state lock, the file from step 1 gets a second name
+   (`vault.kdbx.before-restore`, or the first free of `-2`, `-3`…; a hard
+   link, which fails if the name exists), its fingerprint is compared with
+   step 1's, and the temporary file is renamed over it. Where there was no
+   file, the new one is linked into place, which fails if one appeared. A
+   directory in the vault's place is renamed aside instead, so for a moment
+   nothing is there; if something else takes the place then, the directory
+   stays aside and the answer is `outcome_unknown`. The directory is `fsync`ed. The vault is locked, which
+   also changes the generation, and every grant ends (`vault_changed`).
+
+A failure before the replacement leaves the vault's file as it was and
+removes the temporary one. As for a save, the comparison and the rename are
+not one step (threat model L15), and a failed sync after the rename is
+`outcome_unknown`.
+
+The directories that saves, restores and backups sync — the vault's, after
+the rename and after the old-password copy is deleted; the one that holds each
+directory made for a new vault or a restore; a backup's — are opened as directories
 only (`O_DIRECTORY`), as are those that the settings file's saves and the
-audit log sync. A vault file — to unlock it, or a backup's copy to verify
-it — is opened without waiting (`O_NONBLOCK`) and read only if it is a
+audit log sync. A vault file — to unlock it, for a restore
+to read it and the backup, or a backup's copy to verify it — is opened without waiting (`O_NONBLOCK`) and read only if it is a
 regular file, and a backup checks the vault file and copies it through the
 same descriptor. What a program puts in place of one is not waited on. In
 place of a directory, a FIFO or another file fails that sync at once, as
@@ -761,6 +814,7 @@ where the next page would end).
 | [`src/broker_host.rs`](../src/broker_host.rs) | Agent registry, preparation, admission, audit jobs, expiry and containment. |
 | [`src/agent.rs`](../src/agent.rs) | The agent: socket server, policy, unlock, approvals, `run`. |
 | [`src/vault.rs`](../src/vault.rs) | KDBX4 access, field mapping, atomic saves. |
+| [`src/restore.rs`](../src/restore.rs) | The files of a restore: what is at the vault's path, reading the backup, putting it in place. |
 | [`src/session_lock.rs`](../src/session_lock.rs) | Locking on suspend and screen lock: the D-Bus watchers. |
 | [`src/protocol.rs`](../src/protocol.rs) | Request and response types, framing, fd passing. |
 | [`src/client.rs`](../src/client.rs) | Client side of the protocol; relays a `run`'s input and output. |

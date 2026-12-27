@@ -713,13 +713,16 @@ impl Manager {
         import_buttons.append(&import_dotenv);
         import_group.add(&import_buttons);
         data.append(&import_group);
-        let later = group(
+        let restore_group = group(
             "Restore",
             Some(
-                "A backup is restored by hand: lock the vault, put the backup file in the vault's place and unlock with the master password the backup was made with. The installation guide has the steps. To look at the vault in KeePassXC, open a backup copy, never the live file.",
+                "Put a backup in the vault's place. The agent asks you to approve it, then for the vault's current master password and for the one the backup was made with, in its own dialogs, and keeps the file that is the vault now next to it. To look at the vault in KeePassXC, open a backup copy, never the live file.",
             ),
         );
-        data.append(&later);
+        let restore = button("Restore a backup…", Some("document-revert-symbolic"));
+        restore.set_halign(gtk::Align::Start);
+        restore_group.add(&restore);
+        data.append(&restore_group);
 
         // Settings: the agent's (ADR 0007, section 3).
         let settings = column(24);
@@ -977,6 +980,7 @@ impl Manager {
             add.clone(),
             manager.lock.clone(),
             backup.clone(),
+            restore.clone(),
             passwd.clone(),
             import_keyring.clone(),
             import_dotenv.clone(),
@@ -991,6 +995,7 @@ impl Manager {
             s.submit(Request::ChangePassword, Pending::Change)
         });
         manager.connect_button(&backup, |s| s.backup());
+        manager.connect_button(&restore, |s| s.restore());
         // Not `connect_button`: a revocation does not wait for the human's
         // request (see `revoke`).
         let weak = Rc::downgrade(&manager);
@@ -3205,30 +3210,63 @@ impl Manager {
         *self.editor.borrow_mut() = Some(window);
     }
 
+    /// Import & backup → Create verified backup…
     fn backup(self: &Rc<Self>) {
+        self.file_form(FileForm {
+            title: "Create verified backup",
+            group: "Destination",
+            text: "Choose a folder and a file name, or type a new absolute path (no ~). An existing file is never replaced, even when the file dialog offers to replace it. The agent copies the encrypted vault and checks that the copy opens; it may ask you to unlock first.",
+            icon: "document-save-as-symbolic",
+            tooltip: "Choose the folder and the file name…",
+            choose: "Choose the folder and the file name of the backup",
+            not_local: "Rusthorse backs up only to a local file with a UTF-8 path.",
+            submit: "Back up",
+            dialog: |typed, window, chosen| {
+                backup_dialog(typed).save(Some(window), gio::Cancellable::NONE, chosen);
+            },
+            request: |path| Request::Backup { path },
+        });
+    }
+
+    /// Import & backup → Restore a backup…: this app only names the file.
+    /// The agent reads it, asks for the approval and the passwords, and
+    /// replaces the vault, whether or not there is one, locked or not.
+    fn restore(self: &Rc<Self>) {
+        self.file_form(FileForm {
+            title: "Restore a backup",
+            group: "Backup file",
+            text: "Choose a backup you made, or type its absolute path (no ~). It takes the place of the vault, with every entry as it was when the backup was made and the master password the backup was made with. The vault is locked, and the file it is in now is kept next to it, not deleted.",
+            icon: "document-open-symbolic",
+            tooltip: "Choose the backup file…",
+            choose: "Choose the backup file to restore",
+            not_local: "Rusthorse restores only a local file with a UTF-8 path.",
+            submit: "Restore…",
+            dialog: |typed, window, chosen| {
+                restore_dialog(typed).open(Some(window), gio::Cancellable::NONE, chosen);
+            },
+            request: |path| Request::Restore { path },
+        });
+    }
+
+    /// A window that asks for one file's path, typed or chosen in a file
+    /// dialog, and sends the agent a request with it.
+    fn file_form(self: &Rc<Self>, form: FileForm) {
         let window = adw::Window::builder()
-            .title("Create verified backup")
+            .title(form.title)
             .transient_for(&self.window)
             .modal(true)
             .destroy_with_parent(true)
             .default_width(560)
             .build();
         let body = column(18);
-        let g = group(
-            "Destination",
-            Some(
-                "Choose a folder and a file name, or type a new absolute path (no ~). An existing file is never replaced, even when the file dialog offers to replace it. The agent copies the encrypted vault and checks that the copy opens; it may ask you to unlock first.",
-            ),
-        );
+        let g = group(form.group, Some(form.text));
         let path = adw::EntryRow::builder()
             .title("File path")
             .use_markup(false)
             .build();
-        let choose = button("Choose…", Some("document-save-as-symbolic"));
-        choose.set_tooltip_text(Some("Choose the folder and the file name…"));
-        choose.update_property(&[gtk::accessible::Property::Label(
-            "Choose the folder and the file name of the backup",
-        )]);
+        let choose = button("Choose…", Some(form.icon));
+        choose.set_tooltip_text(Some(form.tooltip));
+        choose.update_property(&[gtk::accessible::Property::Label(form.choose)]);
         choose.set_valign(gtk::Align::Center);
         path.add_suffix(&choose);
         g.add(&path);
@@ -3246,7 +3284,7 @@ impl Manager {
             };
             let row = row.clone();
             let shown = shown.clone();
-            backup_dialog(&typed).save(Some(&w), gio::Cancellable::NONE, move |result| {
+            let chosen = move |result: Result<gio::File, glib::Error>| {
                 // Cancelled or dismissed: the path stays as it was.
                 let Ok(file) = result else { return };
                 let (Some(row), Some(shown)) = (row.upgrade(), shown.upgrade()) else {
@@ -3257,11 +3295,10 @@ impl Manager {
                         row.set_text(&chosen);
                         shown.set_text("");
                     }
-                    None => {
-                        shown.set_text("Rusthorse backs up only to a local file with a UTF-8 path.")
-                    }
+                    None => shown.set_text(form.not_local),
                 }
-            });
+            };
+            (form.dialog)(&typed, &w, Box::new(chosen));
         });
         let header = adw::HeaderBar::builder()
             .show_end_title_buttons(false)
@@ -3269,7 +3306,7 @@ impl Manager {
             .build();
         let cancel = gtk::Button::with_label("Cancel");
         header.pack_start(&cancel);
-        let save = gtk::Button::with_label("Back up");
+        let save = gtk::Button::with_label(form.submit);
         save.add_css_class("suggested-action");
         header.pack_end(&save);
         let view = adw::ToolbarView::new();
@@ -3299,13 +3336,35 @@ impl Manager {
                 if let Some(w) = w.upgrade() {
                     w.close();
                 }
-                s.submit(Request::Backup { path }, Pending::Change);
+                s.submit((form.request)(path), Pending::Change);
             }
         });
         window.present();
         *self.editor.borrow_mut() = Some(window);
     }
 }
+
+/// What **Create verified backup** and **Restore a backup** differ in: see
+/// [`Manager::file_form`].
+#[derive(Clone, Copy)]
+struct FileForm {
+    title: &'static str,
+    /// The title and the text over the path.
+    group: &'static str,
+    text: &'static str,
+    /// The Choose… button: its icon, its tooltip and its accessible name.
+    icon: &'static str,
+    tooltip: &'static str,
+    choose: &'static str,
+    /// Shown when the file chosen is not a local one.
+    not_local: &'static str,
+    submit: &'static str,
+    /// Open the file dialog, which starts at the path typed.
+    dialog: fn(&str, &adw::Window, FileChosen),
+    request: fn(String) -> Request,
+}
+
+type FileChosen = Box<dyn FnOnce(Result<gio::File, glib::Error>)>;
 
 /// The file dialog of **Create verified backup**: it starts at the path in
 /// the form when that is absolute, or offers a name with today's date, as
@@ -3320,6 +3379,20 @@ fn backup_dialog(typed: &str) -> gtk::FileDialog {
         dialog.set_initial_file(Some(&gio::File::for_path(typed)));
     } else {
         dialog.set_initial_name(Some(&backup_name(glib::DateTime::now_local().ok())));
+    }
+    dialog
+}
+
+/// The file dialog of **Restore a backup**: it starts at the path in the
+/// form when that is absolute.
+fn restore_dialog(typed: &str) -> gtk::FileDialog {
+    let dialog = gtk::FileDialog::builder()
+        .title("Choose the backup")
+        .modal(true)
+        .build();
+    let typed = std::path::Path::new(typed);
+    if typed.is_absolute() && typed.file_name().is_some() {
+        dialog.set_initial_file(Some(&gio::File::for_path(typed)));
     }
     dialog
 }

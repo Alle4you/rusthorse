@@ -323,6 +323,7 @@ present and capture only its window, in a dark and a light theme
 | `manager/src/connection.rs`, `manager/src/widget_tests.rs` | The manager's requests to the agent; its widget tests on a virtual display, with a real or a fake agent |
 | `dialog/` | `rusthorse-dialog` (GTK 4) and its tests on a virtual display |
 | `src/vault.rs` | KDBX4 storage, atomic saves |
+| `src/restore.rs` | The files of `restore`: what is at the vault's path, reading the backup, putting it in place (the dialogs and their order are in `src/agent.rs`) |
 | `src/session_lock.rs` | Locking on suspend and screen lock (D-Bus watchers, ADR 0009) |
 | `src/settings.rs` | The agent's settings, their bounds and their file (`agent.toml`, ADR 0007 §3) |
 | `src/keyring.rs`, `src/import.rs` | Imports the agent reads: GNOME Keyring (and a fake one for tests), `.env` parsing, batches (ADR 0012) |

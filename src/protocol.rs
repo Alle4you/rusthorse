@@ -71,17 +71,20 @@ use crate::broker_grant::{AutomaticLocks, GrantLimits};
 /// `status.remembered_approvals`, `status.settings.remember_secs` and
 /// `configure`'s `remember_secs` are gone. A version-12 agent refuses a
 /// `configure` that names it.
-pub const PROTOCOL_VERSION: u32 = 12;
+///
+/// 13: `restore`, and `vault_changed` also for a vault file that changed
+/// while its restore was under way.
+pub const PROTOCOL_VERSION: u32 = 13;
 
 // Clients trust that errors other than `outcome_unknown` mean nothing changed
 // (version 3 and later, N31), and that an approval for `reveal.purpose` says
 // what the manager does (version 4; builds that reported 3 promised a single
 // paste for `copy`), that the agent keeps an entry's `kind` (version 5), and
-// that a run through the broker goes where it names (version 9), and that
+// that a run through the broker goes where it names (version 9), that
 // the agent knows the kind `ssh-key`, which its clients send and read
-// (version 11), and that every approval is asked (version 12). The version
-// must never go back below 12.
-const _: () = assert!(PROTOCOL_VERSION >= 12);
+// (version 11), that every approval is asked (version 12), and that it
+// restores a backup (version 13). The version must never go back below 13.
+const _: () = assert!(PROTOCOL_VERSION >= 13);
 
 /// Largest accepted frame body, in bytes.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -203,6 +206,17 @@ pub enum Request {
     /// opens with the current master password.
     Backup {
         /// Absolute destination path; must not exist.
+        path: String,
+    },
+    /// Put a backup in the vault's place (requires approval). The agent asks
+    /// the human for the current master password first — unless the vault is
+    /// locked and there is no vault file at its path — and reads the backup
+    /// only then; it then asks for the master password the backup was made
+    /// with and checks that the backup opens with it. The vault is left
+    /// locked, and the file that was in its place is kept under another
+    /// name. Since protocol 13.
+    Restore {
+        /// Absolute path of the backup, a KDBX 4 file.
         path: String,
     },
     /// Run a command with secrets in its environment (requires approval).
@@ -436,6 +450,7 @@ impl Request {
             | Request::ChangePassword
             | Request::CreateVault
             | Request::Backup { .. }
+            | Request::Restore { .. }
             | Request::ImportFrom { .. }
             | Request::Run(_)
             | Request::BrokerRunV2(_) => true,
@@ -1138,7 +1153,8 @@ pub enum ErrorCode {
     UnlockFailed,
     /// No vault file exists yet.
     VaultMissing,
-    /// The vault file was changed by another program since it was unlocked.
+    /// The vault file was changed by another program since it was unlocked;
+    /// for `restore`, since the restore began.
     VaultChanged,
     /// No such entry.
     NotFound,
@@ -1774,8 +1790,31 @@ mod tests {
         assert!(edit["changes"].get("kind").is_none());
     }
 
+    /// `docs/protocol.md` names this version, at its head and in its example.
+    #[test]
+    fn the_document_names_this_version() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/protocol.md");
+        let text = std::fs::read_to_string(path).expect("docs/protocol.md");
+        for said in [
+            format!("Protocol version: **{PROTOCOL_VERSION}**"),
+            format!("\"protocol_version\": {PROTOCOL_VERSION},"),
+            format!("\n| {PROTOCOL_VERSION} | "),
+        ] {
+            assert!(text.contains(&said), "no {said:?}");
+        }
+    }
+
     #[test]
     fn request_json_shape_is_stable() {
+        let restore = Request::Restore {
+            path: "/b.kdbx".into(),
+        };
+        // Lost, its answer leaves the client not knowing what the vault is.
+        assert!(restore.has_effects());
+        assert_eq!(
+            serde_json::to_value(restore).expect("json"),
+            serde_json::json!({"type": "restore", "path": "/b.kdbx"})
+        );
         let json = serde_json::to_value(Request::Reveal {
             name: "x".into(),
             notes: false,

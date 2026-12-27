@@ -3364,9 +3364,9 @@ fn listed(h: &Harness) -> String {
     text(&out.stdout)
 }
 
-/// Restoring a backup on the same computer, as `docs/installation.md` says
-/// to: there is no restore command, the human locks the vault, keeps the
-/// file as it is, puts the backup in its place and unlocks. The agent goes
+/// Restoring a backup by hand, without `rusthorse restore`, as
+/// `docs/installation.md` says still works: the human locks the vault, keeps
+/// the file as it is, puts the backup in its place and unlocks. The agent goes
 /// on running. What changed since the backup is gone, the master password
 /// too, and the file that was kept holds it.
 #[test]
@@ -7963,7 +7963,8 @@ mod requester_leaves {
                 let said = audit_outcomes(&h, action);
                 assert!(
                     !said.iter().any(
-                        |o| ["unlocked", "changed", "created", "written"].contains(&o.as_str())
+                        |o| ["unlocked", "changed", "created", "written", "restored"]
+                            .contains(&o.as_str())
                     ),
                     "{action}: {said:?}"
                 );
@@ -8044,6 +8045,32 @@ mod requester_leaves {
                     ]);
                     let done = vault_changes(&h);
                     (h, Request::ChangePassword, done)
+                },
+            },
+            Case {
+                action: "restore",
+                dialogs: 3,
+                aborted: "before the vault was replaced",
+                setup: || {
+                    let h = unlocked();
+                    let backup = h.dir.path().join("backup.kdbx");
+                    let made = "the password of the backup";
+                    drop(
+                        Vault::create(
+                            &backup,
+                            SecretString::new(made.into()),
+                            KdfParams::INSECURE_FOR_TESTS,
+                        )
+                        .expect("create"),
+                    );
+                    h.decide(&[Decision::AllowOnce]);
+                    h.ui.passwords
+                        .lock()
+                        .unwrap()
+                        .extend([Some(PASSWORD.to_string()), Some(made.to_string())]);
+                    let done = vault_changes(&h);
+                    let path = backup.to_str().expect("utf8").into();
+                    (h, Request::Restore { path }, done)
                 },
             },
             Case {
@@ -8258,7 +8285,14 @@ mod requester_leaves {
                 ..EntryChanges::default()
             },
         };
-        for (action, request) in [("passwd", Request::ChangePassword), ("edit", edit)] {
+        let restore = Request::Restore {
+            path: "/nonexistent/backup.kdbx".into(),
+        };
+        for (action, request) in [
+            ("passwd", Request::ChangePassword),
+            ("edit", edit),
+            ("restore", restore),
+        ] {
             let h = unlocked();
             h.decide(&[Decision::AllowOnce]);
             let stream = UnixStream::connect(&h.socket).expect("connect");
@@ -12265,5 +12299,1076 @@ mod broker_cli {
             "{report}"
         );
         assert!(report.contains(&ca_line(false)), "{report}");
+    }
+}
+
+/// `rusthorse restore` (issue #4's tables): what is asked, in which order,
+/// and that nothing changes unless every answer is right.
+mod restore {
+    use super::requester_leaves::{leave_at, record_of};
+    use super::*;
+    use rusthorse::protocol::{ErrorCode, Request, Response};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The master password the backup was made with.
+    const OLD_PASSWORD: &str = "the password of the backup";
+    const CURRENT_PROMPT: &str = "Type the CURRENT master password of the vault.";
+    const BACKUP_PROMPT: &str = "Type the master password the BACKUP was made with.";
+    const UNLOCKED_WARNING: &str = "The vault is unlocked, but";
+    const UNREAD_WARNING: &str = "So its master password is not asked for.";
+
+    /// A backup in the test's directory: a vault that holds `BACKED_UP` and
+    /// opens with [`OLD_PASSWORD`].
+    fn backup_in(h: &Harness) -> PathBuf {
+        let path = h.dir.path().join("backup.kdbx");
+        let mut vault = Vault::create(
+            &path,
+            SecretString::new(OLD_PASSWORD.into()),
+            KdfParams::INSECURE_FOR_TESTS,
+        )
+        .expect("create");
+        let entry = rusthorse::protocol::NewEntry {
+            name: "BACKED_UP".into(),
+            ..Default::default()
+        };
+        vault
+            .add(&entry, &SecretString::new("fake-old-value".into()), false)
+            .expect("add");
+        vault.save().expect("save");
+        std::fs::remove_file(h.dir.path().join("backup.kdbx.bak")).expect("only the backup");
+        path
+    }
+
+    /// A harness whose locked vault holds `NOW`, and a backup.
+    fn setup() -> (Harness, PathBuf) {
+        let h = Harness::new();
+        seed(&h, &[("NOW", "abcdefgh")]);
+        std::fs::remove_file(h.dir.path().join("vault.kdbx.bak")).expect("only the vault");
+        let backup = backup_in(&h);
+        (h, backup)
+    }
+
+    fn unlock(h: &Harness) {
+        assert!(h.run(&["unlock"]).status.success());
+        h.ui.password_prompts.lock().unwrap().clear();
+    }
+
+    /// The vault is still the unlocked one: a command that uses it runs
+    /// without a password dialog, which would be cancelled.
+    fn runs_without_a_password(h: &Harness) {
+        types(h, &[]);
+        h.ui.passwords.lock().unwrap().push_back(None);
+        h.ui.password_prompts.lock().unwrap().clear();
+        h.ui.decisions.lock().unwrap().clear();
+        h.decide(&[Decision::AllowOnce]);
+        let out = h.run(&["run", "NOW", "--", "true"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(h.ui.password_prompts.lock().unwrap().is_empty());
+    }
+
+    /// What the human types from now on, one dialog after the other.
+    fn types(h: &Harness, passwords: &[&str]) {
+        let mut queue = h.ui.passwords.lock().unwrap();
+        queue.clear();
+        queue.extend(passwords.iter().map(|p| Some(p.to_string())));
+    }
+
+    /// `rusthorse restore`, allowed if it gets to the approval: its exit
+    /// status and what it said.
+    fn restore(h: &Harness, backup: &Path) -> (Option<i32>, String) {
+        h.ui.password_prompts.lock().unwrap().clear();
+        h.ui.decisions.lock().unwrap().clear();
+        h.decide(&[Decision::AllowOnce]);
+        let out = h.run(&["restore", backup.to_str().expect("utf8")]);
+        (out.status.code(), text(&out.stderr))
+    }
+
+    /// Which passwords were asked for in the last restore, by headline.
+    fn asked(h: &Harness) -> Vec<&'static str> {
+        h.ui.password_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                if p.contains(CURRENT_PROMPT) {
+                    CURRENT_PROMPT
+                } else if p.contains(BACKUP_PROMPT) {
+                    BACKUP_PROMPT
+                } else {
+                    panic!("another dialog: {p}")
+                }
+            })
+            .collect()
+    }
+
+    fn warnings(h: &Harness) -> String {
+        let request = h.ui.last_approval.lock().unwrap().clone().expect("asked");
+        request.warnings.join("\n")
+    }
+
+    /// The names in the test's directory, but for the agent's own (its
+    /// socket's and its log's), with a digest of what each file holds.
+    fn everything(h: &Harness) -> std::collections::BTreeMap<String, String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        std::fs::read_dir(h.dir.path())
+            .expect("list")
+            .map(|e| e.expect("entry"))
+            .filter(|e| e.file_name() != "run" && e.file_name() != "state")
+            .map(|e| {
+                let holds = if e.file_type().expect("type").is_file() {
+                    let mut digest = DefaultHasher::new();
+                    std::fs::read(e.path()).expect("read").hash(&mut digest);
+                    format!("{:016x}", digest.finish())
+                } else {
+                    "not a file".to_string()
+                };
+                (e.file_name().to_string_lossy().into_owned(), holds)
+            })
+            .collect()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    fn kept(h: &Harness) -> PathBuf {
+        h.dir.path().join("vault.kdbx.before-restore")
+    }
+
+    /// The vault is the backup, and opens with its password.
+    fn assert_restored(h: &Harness) {
+        assert!(status(h).locked, "left unlocked");
+        types(h, &[OLD_PASSWORD]);
+        let names = listed(h);
+        assert!(names.contains("BACKED_UP"), "{names}");
+        assert!(!names.contains("NOW"), "{names}");
+    }
+
+    #[test]
+    fn a_restored_backup_is_the_vault_and_what_it_replaced_is_kept() {
+        for start_unlocked in [false, true] {
+            let (h, backup) = setup();
+            if start_unlocked {
+                unlock(&h);
+            }
+            let before = std::fs::read(h.vault_path()).expect("vault");
+            let copy = std::fs::read(&backup).expect("backup");
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(code, Some(0), "{said}");
+            assert_eq!(asked(&h), [CURRENT_PROMPT, BACKUP_PROMPT]);
+            for secret in [PASSWORD, OLD_PASSWORD, "fake-old-value", "abcdefgh"] {
+                assert!(!said.contains(secret), "{secret:?} was said");
+                assert!(!h.audit_text().contains(secret), "{secret:?} is in the log");
+            }
+            assert!(said.contains("The vault is locked"), "{said}");
+            assert!(said.contains("vault.kdbx.before-restore"), "{said}");
+            // The very bytes of the backup, for the owner alone.
+            assert_eq!(std::fs::read(h.vault_path()).expect("vault"), copy);
+            assert_eq!(mode(&h.vault_path()), 0o600);
+            assert_eq!(std::fs::read(kept(&h)).expect("kept"), before);
+            // Nothing else is left behind, and the backup is as it was.
+            let names: Vec<String> = everything(&h).into_keys().collect();
+            assert_eq!(
+                names,
+                ["backup.kdbx", "vault.kdbx", "vault.kdbx.before-restore"]
+            );
+            assert_eq!(std::fs::read(&backup).expect("backup"), copy);
+            assert_eq!(audit_outcomes(&h, "restore"), ["allowed_once", "restored"]);
+            // What was approved: both files, and no warning of a vault gone.
+            let shown = |label| approval_detail(&h, label).unwrap_or_default();
+            assert_eq!(shown("Backup"), backup.display().to_string());
+            assert_eq!(shown("Vault"), h.vault_path().display().to_string());
+            assert_eq!(
+                shown("What is there now is kept as"),
+                kept(&h).display().to_string()
+            );
+            let warned = warnings(&h);
+            assert!(
+                warned.contains("Restore only a backup you made"),
+                "{warned}"
+            );
+            assert!(!warned.contains("Deny unless"), "{warned}");
+            assert_restored(&h);
+            // The agent saves into it as into any other vault.
+            h.add_secret("LATER", "qrstuvwx", &[]);
+            assert!(listed(&h).contains("LATER"));
+        }
+    }
+
+    /// The current master password comes before anything is read of the
+    /// backup — here a file that is not there, which no answer says until
+    /// then — in both states of the vault, and nothing changes without it:
+    /// not the files, and an unlocked vault stays unlocked.
+    #[test]
+    fn a_restore_needs_the_current_master_password_first() {
+        for start_unlocked in [false, true] {
+            let (h, backup) = setup();
+            if start_unlocked {
+                unlock(&h);
+            }
+            let missing = h.dir.path().join("no-such-backup.kdbx");
+            let before = everything(&h);
+            let unchanged = |case: &str| {
+                assert_eq!(everything(&h), before, "{case}");
+                assert_eq!(status(&h).locked, !start_unlocked, "{case}");
+            };
+            // The backup's password, which its maker knows, does not do.
+            types(&h, &[OLD_PASSWORD, "", "another guess", PASSWORD]);
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("wrong current master password"), "{said}");
+            assert!(said.contains("the backup was not read"), "{said}");
+            assert_eq!(asked(&h), [CURRENT_PROMPT; 3], "an empty answer is one");
+            {
+                let prompts = h.ui.password_prompts.lock().unwrap();
+                assert!(prompts[1].starts_with("Wrong password (attempt 1 of 3)"));
+                assert!(prompts[2].starts_with("Nothing was typed (attempt 2 of 3)"));
+            }
+            unchanged("three wrong passwords");
+
+            types(&h, &["wrong", "wrong", "wrong"]);
+            let (code, said) = restore(&h, &missing);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(!said.contains("there is no file"), "read first: {said}");
+            unchanged("three wrong passwords and no backup");
+
+            types(&h, &["", "", ""]);
+            let (code, said) = restore(&h, &missing);
+            assert_eq!(code, Some(4), "{said}");
+            assert!(said.contains("was not typed"), "{said}");
+            unchanged("nothing typed");
+
+            h.ui.passwords.lock().unwrap().push_back(None);
+            let (code, said) = restore(&h, &missing);
+            assert_eq!(code, Some(4), "{said}");
+            assert!(said.contains("the backup was not read"), "{said}");
+            unchanged("cancelled");
+
+            *h.ui.password_timeouts.lock().unwrap() = vec![0];
+            let (code, said) = restore(&h, &missing);
+            assert_eq!(code, Some(4), "{said}");
+            assert!(said.contains("in time"), "{said}");
+            h.ui.password_timeouts.lock().unwrap().clear();
+            unchanged("not answered");
+            // No password, right or wrong, is in the log.
+            for secret in [PASSWORD, OLD_PASSWORD, "another guess", "fake-old-value"] {
+                assert!(!h.audit_text().contains(secret), "{secret:?} is in the log");
+            }
+
+            assert_eq!(
+                audit_outcomes(&h, "restore"),
+                [
+                    "allowed_once",
+                    "wrong_password",
+                    "wrong_password",
+                    "allowed_once",
+                    "wrong_password",
+                    "wrong_password",
+                    "wrong_password",
+                    "allowed_once",
+                    "cancelled",
+                    "allowed_once",
+                    "cancelled",
+                    "allowed_once",
+                    "timed_out"
+                ]
+            );
+            assert!(h.audit_text().contains("the current master password"));
+            // Right at the last attempt: only now is the backup looked at.
+            types(&h, &["wrong", "", PASSWORD]);
+            let (code, said) = restore(&h, &missing);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("there is no file at"), "{said}");
+            unchanged("no backup");
+            if start_unlocked {
+                runs_without_a_password(&h);
+            }
+        }
+    }
+
+    /// Whatever is wrong with the request or the backup, nothing changes;
+    /// denied, nothing is even said about the backup.
+    #[test]
+    fn a_restore_that_cannot_be_done_changes_nothing() {
+        let (h, backup) = setup();
+        let at = |name: &str| h.dir.path().join(name);
+        let good = std::fs::read(&backup).expect("backup");
+        std::fs::write(at("text"), "not a vault at all").expect("write");
+        let mut older = good.clone();
+        older[10] = 3;
+        std::fs::write(at("older.kdbx"), older).expect("write");
+        std::fs::write(at("header.kdbx"), &good[..9]).expect("write");
+        std::fs::write(at("damaged.kdbx"), &good[..good.len() / 2]).expect("write");
+        std::fs::create_dir(at("directory")).expect("mkdir");
+        nix::unistd::mkfifo(&at("fifo"), nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        unlock(&h);
+        let before = everything(&h);
+        let unchanged = |case: &str| {
+            assert_eq!(everything(&h), before, "{case}");
+            assert!(!status(&h).locked, "{case}: locked");
+        };
+
+        // Denied, and not answered.
+        for decision in [Decision::Deny, Decision::TimedOut] {
+            h.decide(&[decision]);
+            let out = h.run(&["restore", at("text").to_str().expect("utf8")]);
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(4), "{said}");
+            assert!(!said.contains("KeePass"), "the backup was read: {said}");
+            unchanged("denied");
+        }
+        assert!(h.ui.password_prompts.lock().unwrap().is_empty());
+        assert_eq!(audit_outcomes(&h, "restore"), ["denied", "timed_out"]);
+
+        // A path the agent would resolve from its own directory.
+        let asked_before = h.ui.approvals_asked.load(Ordering::SeqCst);
+        let (code, _) = error_of(&h.call(&Request::Restore {
+            path: "backup.kdbx".into(),
+        }));
+        assert_eq!(code, ErrorCode::InvalidRequest);
+        assert_eq!(h.ui.approvals_asked.load(Ordering::SeqCst), asked_before);
+
+        for (name, why, prompts) in [
+            ("nothing", "there is no file at", 1),
+            ("text", "is not a KeePass (KDBX) file", 1),
+            ("older.kdbx", "is a KDBX 3 file", 1),
+            ("header.kdbx", "ends within its header", 1),
+            ("directory", "is not a regular file", 1),
+            ("fifo", "is not a regular file", 1),
+            ("damaged.kdbx", "does not open", 2),
+        ] {
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let (code, said) = restore(&h, &at(name));
+            assert_eq!(code, Some(1), "{name}: {said}");
+            assert!(said.contains(why), "{name}: {said}");
+            assert!(said.contains("nothing was changed"), "{name}: {said}");
+            assert_eq!(asked(&h).len(), prompts, "{name}");
+            assert_eq!(
+                audit_outcomes(&h, "restore").last().map(String::as_str),
+                Some("failed"),
+                "{name}"
+            );
+            unchanged(name);
+        }
+
+        // The backup's password: wrong, cancelled, not answered.
+        types(&h, &[PASSWORD, PASSWORD, "", "wrong"]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(
+            said.contains("wrong master password for the backup"),
+            "{said}"
+        );
+        assert_eq!(
+            asked(&h),
+            [CURRENT_PROMPT, BACKUP_PROMPT, BACKUP_PROMPT, BACKUP_PROMPT]
+        );
+        unchanged("a wrong password for the backup");
+        types(&h, &[PASSWORD]);
+        h.ui.passwords.lock().unwrap().push_back(None);
+        assert_eq!(restore(&h, &backup).0, Some(4));
+        unchanged("cancelled at the backup's password");
+        types(&h, &[PASSWORD]);
+        *h.ui.password_timeouts.lock().unwrap() = vec![1];
+        assert_eq!(restore(&h, &backup).0, Some(4));
+        unchanged("the backup's password was not typed");
+    }
+
+    /// A restore changes the mode of no directory that was there, and gives
+    /// each file it replaces a name of its own.
+    #[test]
+    fn a_restore_keeps_the_vault_it_replaces_and_never_replaces_that_copy() {
+        let (h, backup) = setup();
+        chmod(h.dir.path(), 0o750);
+        std::fs::write(kept(&h), "kept from another time").expect("write");
+        let before = std::fs::read(h.vault_path()).expect("vault");
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        let second = h.dir.path().join("vault.kdbx.before-restore-2");
+        assert!(said.contains(second.to_str().expect("utf8")), "{said}");
+        assert_eq!(std::fs::read(&second).expect("kept"), before);
+        types(&h, &[OLD_PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert!(h.dir.path().join("vault.kdbx.before-restore-3").exists());
+        assert_eq!(std::fs::read(&second).expect("kept"), before);
+        assert_eq!(
+            std::fs::read(kept(&h)).expect("kept"),
+            b"kept from another time"
+        );
+        assert_eq!(mode(h.dir.path()), 0o750);
+    }
+
+    /// The name the dialog gave is taken before the end: the restore stops
+    /// rather than use another, or replace what has it.
+    #[test]
+    fn a_kept_name_taken_meanwhile_stops_the_restore() {
+        let (h, backup) = setup();
+        let before = std::fs::read(h.vault_path()).expect("vault");
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let name = kept(&h);
+        *h.ui.on_dialog.lock().unwrap() = Some((
+            2,
+            Box::new(move || std::fs::write(name, "someone else's").expect("write")),
+        ));
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(1), "{said}");
+        assert_eq!(std::fs::read(kept(&h)).expect("kept"), b"someone else's");
+        assert_eq!(std::fs::read(h.vault_path()).expect("vault"), before);
+    }
+
+    #[test]
+    fn a_vault_file_changed_during_its_restore_is_not_replaced() {
+        for start_unlocked in [false, true] {
+            let (h, backup) = setup();
+            if start_unlocked {
+                unlock(&h);
+            }
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let vault = h.vault_path();
+            let at = h.ui.dialogs.load(Ordering::SeqCst) + 2;
+            *h.ui.on_dialog.lock().unwrap() = Some((
+                at,
+                Box::new(move || std::fs::write(vault, "saved by another program").expect("write")),
+            ));
+            let (code, message) = {
+                h.decide(&[Decision::AllowOnce]);
+                error_of(&h.call(&Request::Restore {
+                    path: backup.to_str().expect("utf8").into(),
+                }))
+            };
+            assert_eq!(code, ErrorCode::VaultChanged, "{message}");
+            assert_eq!(
+                std::fs::read(h.vault_path()).expect("vault"),
+                b"saved by another program"
+            );
+            assert!(!kept(&h).exists(), "a copy was left");
+            assert_eq!(status(&h).locked, !start_unlocked);
+            assert_eq!(
+                audit_outcomes(&h, "restore"),
+                ["allowed_once", "restored", "failed"]
+            );
+        }
+    }
+
+    /// A vault that appears where there was none is not replaced either.
+    #[test]
+    fn a_vault_that_appears_during_a_restore_is_not_replaced() {
+        let h = without_vault();
+        let backup = backup_in(&h);
+        types(&h, &[OLD_PASSWORD]);
+        let vault = h.vault_path();
+        *h.ui.on_dialog.lock().unwrap() = Some((
+            1,
+            Box::new(move || std::fs::write(vault, "a new vault").expect("write")),
+        ));
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(1), "{said}");
+        assert_eq!(
+            std::fs::read(h.vault_path()).expect("vault"),
+            b"a new vault"
+        );
+    }
+
+    /// What is restored is what the password opened, even if the backup's
+    /// file is another by then.
+    #[test]
+    fn a_backup_swapped_after_it_was_read_is_not_what_is_restored() {
+        let (h, backup) = setup();
+        let read = std::fs::read(&backup).expect("backup");
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let swapped = backup.clone();
+        *h.ui.on_dialog.lock().unwrap() = Some((
+            2,
+            Box::new(move || std::fs::write(swapped, "something else").expect("write")),
+        ));
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(std::fs::read(h.vault_path()).expect("vault"), read);
+    }
+
+    /// On a computer without a vault, locked: only the backup's password,
+    /// and no warning of a vault that vanished.
+    #[test]
+    fn a_backup_is_restored_where_there_is_no_vault() {
+        let h = without_vault();
+        let backup = backup_in(&h);
+        types(&h, &[OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(asked(&h), [BACKUP_PROMPT]);
+        assert!(!warnings(&h).contains("Deny unless"), "{}", warnings(&h));
+        assert_eq!(approval_detail(&h, "What is there now is kept as"), None);
+        assert!(!said.contains("before-restore"), "{said}");
+        assert!(!kept(&h).exists());
+        assert_eq!(mode(&h.vault_path()), 0o600);
+        assert_restored(&h);
+    }
+
+    /// `docs/installation.md`: with the master password forgotten, lock,
+    /// move the vault file elsewhere, restore. Moving the file is not enough
+    /// while the vault is unlocked.
+    #[test]
+    fn a_forgotten_master_password_is_restored_around_by_moving_the_vault_file() {
+        let (h, backup) = setup();
+        unlock(&h);
+        let aside = h.dir.path().join("forgotten.kdbx");
+        assert!(h.run(&["lock"]).status.success());
+        assert!(status(&h).locked);
+        std::fs::rename(h.vault_path(), &aside).expect("move");
+        types(&h, &[OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(asked(&h), [BACKUP_PROMPT]);
+        assert!(!warnings(&h).contains(UNLOCKED_WARNING));
+        assert_restored(&h);
+        assert!(Vault::open(&aside, SecretString::new(PASSWORD.into())).is_ok());
+    }
+
+    /// A vault file with a sound header that is damaged further in: its
+    /// password cannot be checked, and the restore does not go on without.
+    #[test]
+    fn a_damaged_vault_file_refuses_the_restore() {
+        let (h, backup) = setup();
+        let bytes = std::fs::read(h.vault_path()).expect("vault");
+        for (case, damaged) in [
+            ("cut short", &bytes[..bytes.len() / 2]),
+            ("only its signature", &bytes[..8]),
+        ] {
+            std::fs::write(h.vault_path(), damaged).expect("write");
+            let before = everything(&h);
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(code, Some(1), "{case}: {said}");
+            assert!(said.contains("move that file elsewhere"), "{case}: {said}");
+            assert_eq!(asked(&h), [CURRENT_PROMPT], "{case}");
+            assert_eq!(everything(&h), before, "{case}");
+        }
+    }
+
+    /// A KDBX 3 vault does not tell a wrong password from damage: it is a
+    /// wrong password, with its three attempts, and not a file to move away.
+    #[test]
+    fn a_wrong_password_for_a_kdbx_3_vault_is_a_wrong_password() {
+        // A sound KDBX 3.1 header, then noise that no password opens.
+        let mut old = vec![0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5, 1, 0, 3, 0];
+        let aes = [
+            0x31, 0xc1, 0xf2, 0xe6, 0xbf, 0x71, 0x43, 0x50, 0xbe, 0x58, 0x05, 0x21, 0x6a, 0xfc,
+            0x5a, 0xff,
+        ];
+        for (id, field) in [
+            (2u8, &aes[..]),
+            (3, &[0; 4]),
+            (4, &[1; 32]),
+            (5, &[2; 32]),
+            (6, &[1, 0, 0, 0, 0, 0, 0, 0]),
+            (7, &[3; 16]),
+            (8, &[4; 32]),
+            (9, &[5; 32]),
+            (10, &[2, 0, 0, 0]),
+            (0, b"\r\n\r\n"),
+        ] {
+            old.push(id);
+            old.extend((field.len() as u16).to_le_bytes());
+            old.extend(field);
+        }
+        old.extend((0..=255u8).map(|b| b.wrapping_mul(167)));
+        let (h, backup) = setup();
+        std::fs::write(h.vault_path(), &old).expect("write");
+        types(&h, &["one", "two", "three"]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("wrong current master password"), "{said}");
+        assert_eq!(asked(&h), [CURRENT_PROMPT; 3]);
+        assert_eq!(std::fs::read(h.vault_path()).expect("vault"), old);
+    }
+
+    /// Locked, with something at the vault's path that is no vault: nothing
+    /// to check a password against, which the dialog says.
+    #[test]
+    fn a_vault_file_that_cannot_be_read_is_replaced_with_a_warning() {
+        type Put = fn(&Path);
+        let cases: [(&str, &str, Put); 4] = [
+            ("text", "it is not a KeePass (KDBX) file", |p| {
+                std::fs::write(p, "text").expect("write");
+            }),
+            ("empty", "it is not a KeePass (KDBX) file", |p| {
+                std::fs::write(p, "").expect("write");
+            }),
+            ("fifo", "it is not a regular file", |p| {
+                nix::unistd::mkfifo(p, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+            }),
+            ("directory", "it is not a regular file", |p| {
+                std::fs::create_dir(p).expect("mkdir");
+                std::fs::write(p.join("inside"), "kept").expect("write");
+            }),
+        ];
+        for (case, reason, put) in cases {
+            let h = without_vault();
+            let backup = backup_in(&h);
+            put(&h.vault_path());
+            let kind = |p: &Path| std::fs::metadata(p).expect("metadata").file_type();
+            let was = kind(&h.vault_path());
+            types(&h, &[OLD_PASSWORD]);
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(code, Some(0), "{case}: {said}");
+            assert_eq!(asked(&h), [BACKUP_PROMPT], "{case}");
+            let warned = warnings(&h);
+            assert!(warned.contains(reason), "{case}: {warned}");
+            assert!(warned.contains(UNREAD_WARNING), "{case}: {warned}");
+            assert_eq!(kind(&kept(&h)), was, "{case}: not kept");
+            if case == "directory" {
+                assert!(kept(&h).join("inside").exists());
+            }
+            assert_restored(&h);
+        }
+    }
+
+    /// A file that cannot be examined, opened or read is not taken for
+    /// one that is no vault; nobody is asked anything.
+    #[test]
+    fn a_vault_file_that_cannot_be_opened_refuses_the_restore() {
+        let refused = |h: &Harness, backup: &Path, case: &str| {
+            let dialogs = h.ui.dialogs.load(Ordering::SeqCst);
+            let (code, said) = restore(h, backup);
+            assert_eq!(code, Some(1), "{case}: {said}");
+            assert!(said.contains("cannot tell what is at"), "{case}: {said}");
+            assert_eq!(h.ui.dialogs.load(Ordering::SeqCst), dialogs, "{case}");
+            assert!(!kept(h).exists(), "{case}");
+            assert!(audit_outcomes(h, "restore").is_empty(), "{case}");
+        };
+        for start_unlocked in [false, true] {
+            // A link that leads nowhere.
+            let (h, backup) = setup();
+            if start_unlocked {
+                unlock(&h);
+            }
+            std::fs::rename(h.vault_path(), h.dir.path().join("moved")).expect("move");
+            std::os::unix::fs::symlink("/nonexistent/vault", h.vault_path()).expect("link");
+            refused(&h, &backup, "a broken link");
+            assert!(h.vault_path().is_symlink());
+        }
+        // A lease held by another program, which only needs to be able to
+        // open the file: the agent's opening, which does not wait, fails.
+        // (None is given while a child of another test holds a copy of a
+        // descriptor of the file: try again for a while.)
+        if python3() {
+            let (h, backup) = setup();
+            let before = std::fs::read(h.vault_path()).expect("vault");
+            let mut holder = Command::new("/usr/bin/python3")
+                .args([
+                    "-c",
+                    "import fcntl, os, signal, sys, time\n\
+                     signal.signal(signal.SIGIO, signal.SIG_IGN)\n\
+                     fd = os.open(sys.argv[1], os.O_RDWR)\n\
+                     for _ in range(200):\n\
+                     \x20try:\n\
+                     \x20 fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)\n\
+                     \x20 break\n\
+                     \x20except BlockingIOError:\n\
+                     \x20 time.sleep(0.05)\n\
+                     else:\n\
+                     \x20sys.exit('no lease')\n\
+                     print('held', flush=True)\n\
+                     sys.stdin.read()\n",
+                ])
+                .arg(h.vault_path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("python3");
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(holder.stdout.take().expect("stdout")),
+                &mut line,
+            )
+            .expect("read");
+            assert_eq!(line, "held\n", "no lease could be taken here");
+            refused(&h, &backup, "a lease");
+            drop(holder.stdin.take());
+            holder.wait().expect("wait");
+            assert_eq!(std::fs::read(h.vault_path()).expect("vault"), before);
+        }
+        if nix::unistd::geteuid().is_root() {
+            return; // root opens any file
+        }
+        let (h, backup) = setup();
+        chmod(&h.vault_path(), 0o000);
+        refused(&h, &backup, "mode 000");
+        chmod(&h.vault_path(), 0o600);
+        // The directory, closed once connected: the socket is below it.
+        let stream = std::os::unix::net::UnixStream::connect(&h.socket).expect("connect");
+        let reopen = Reopen(h.dir.path().to_path_buf());
+        chmod(h.dir.path(), 0o000);
+        let dialogs = h.ui.dialogs.load(Ordering::SeqCst);
+        let request = Request::Restore {
+            path: backup.to_str().expect("utf8").into(),
+        };
+        rusthorse::protocol::send_frame(&stream, &request, &[]).expect("send");
+        let response: Response = rusthorse::protocol::read_message(&stream).expect("an answer");
+        drop(reopen);
+        let (code, message) = error_of(&response);
+        assert_eq!(code, ErrorCode::InvalidRequest, "{message}");
+        assert!(message.contains("cannot tell what is at"), "{message}");
+        assert_eq!(h.ui.dialogs.load(Ordering::SeqCst), dialogs);
+    }
+
+    /// Unlocked, the vault's own password is asked for whatever is at its
+    /// path, checked against the vault the agent holds, with a warning.
+    #[test]
+    fn an_unlocked_vault_needs_its_current_master_password_with_no_vault_file_there() {
+        let (h, backup) = setup();
+        unlock(&h);
+        std::fs::rename(h.vault_path(), h.dir.path().join("moved")).expect("move");
+        types(&h, &["wrong", OLD_PASSWORD, "wrong"]);
+        let (code, said) = restore(&h, &h.dir.path().join("no-such-backup"));
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("wrong current master password"), "{said}");
+        assert_eq!(asked(&h), [CURRENT_PROMPT; 3]);
+        let warned = warnings(&h);
+        assert!(warned.contains(UNLOCKED_WARNING), "{warned}");
+        assert!(warned.contains("there is no vault file"), "{warned}");
+        assert!(!h.vault_path().exists());
+        assert!(!status(&h).locked);
+        runs_without_a_password(&h);
+
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(asked(&h), [CURRENT_PROMPT, BACKUP_PROMPT]);
+        assert_restored(&h);
+    }
+
+    /// Another vault put in the place of an unlocked one: the password asked
+    /// for is the one the agent holds, not that file's, which whoever put it
+    /// there knows.
+    #[test]
+    fn an_unlocked_vault_needs_its_own_password_when_its_file_is_another_vault() {
+        let (h, backup) = setup();
+        unlock(&h);
+        std::fs::copy(&backup, h.vault_path()).expect("replace");
+        let before = everything(&h);
+        types(&h, &[OLD_PASSWORD, OLD_PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("wrong current master password"), "{said}");
+        assert_eq!(asked(&h), [CURRENT_PROMPT; 3]);
+        assert_eq!(everything(&h), before);
+        assert!(!status(&h).locked);
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_restored(&h);
+    }
+
+    /// The error code of each way a restore stops: the command line's exit
+    /// status does not tell them apart (`docs/protocol.md`).
+    #[test]
+    fn each_failure_of_a_restore_has_its_code() {
+        let code = |h: &Harness, path: &Path, decision, passwords: &[&str]| {
+            types(h, passwords);
+            h.ui.decisions.lock().unwrap().clear();
+            h.decide(&[decision]);
+            let path = path.to_str().expect("utf8").into();
+            error_of(&h.call(&Request::Restore { path })).0
+        };
+        let allow = Decision::AllowOnce;
+        let (h, backup) = setup();
+        assert_eq!(code(&h, &backup, Decision::Deny, &[]), ErrorCode::Denied);
+        assert_eq!(
+            code(&h, &backup, allow, &["", "", ""]),
+            ErrorCode::Cancelled
+        );
+        assert_eq!(
+            code(&h, &backup, allow, &["wrong", "", ""]),
+            ErrorCode::UnlockFailed
+        );
+        assert_eq!(
+            code(&h, &h.dir.path().join("none"), allow, &[PASSWORD]),
+            ErrorCode::InvalidRequest
+        );
+        if !nix::unistd::geteuid().is_root() {
+            // The new file cannot be written next to the vault.
+            chmod(h.dir.path(), 0o500);
+            let reopen = Reopen(h.dir.path().to_path_buf());
+            let answered = code(&h, &backup, allow, &[PASSWORD, OLD_PASSWORD]);
+            drop(reopen);
+            assert_eq!(answered, ErrorCode::Internal);
+        }
+        // The vault's file, while the backup's password is typed: gone, and a
+        // directory instead.
+        for directory in [false, true] {
+            let (h, backup) = setup();
+            let vault = h.vault_path();
+            *h.ui.on_dialog.lock().unwrap() = Some((
+                2,
+                Box::new(move || {
+                    std::fs::remove_file(&vault).expect("remove");
+                    if directory {
+                        std::fs::create_dir(&vault).expect("mkdir");
+                    }
+                }),
+            ));
+            assert_eq!(
+                code(&h, &backup, allow, &[PASSWORD, OLD_PASSWORD]),
+                ErrorCode::VaultChanged
+            );
+            assert_eq!(h.vault_path().exists(), directory);
+            assert!(!kept(&h).exists());
+        }
+    }
+
+    /// The command resolves a relative path from its own directory, and needs
+    /// that directory for no other: here it is deleted first.
+    #[test]
+    fn the_command_resolves_the_path_of_the_backup() {
+        let (h, backup) = setup();
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        h.decide(&[Decision::AllowOnce]);
+        let relative = h
+            .cmd(&["restore", "backup.kdbx"])
+            .current_dir(h.dir.path())
+            .output()
+            .expect("run");
+        assert_eq!(
+            relative.status.code(),
+            Some(0),
+            "{}",
+            text(&relative.stderr)
+        );
+        assert_restored(&h);
+
+        let (h2, _) = setup();
+        let gone = h2.dir.path().join("gone");
+        std::fs::create_dir(&gone).expect("mkdir");
+        types(&h2, &[PASSWORD, OLD_PASSWORD]);
+        h2.decide(&[Decision::AllowOnce]);
+        let command = h2.cmd(&["restore", backup.to_str().expect("utf8")]);
+        let mut shell = Command::new("/bin/sh");
+        shell.env_clear().current_dir(&gone);
+        for (name, value) in command.get_envs() {
+            shell.env(name, value.expect("set"));
+        }
+        let out = shell
+            .args(["-c", "rmdir \"$0\" && exec \"$@\""])
+            .arg(&gone)
+            .arg(command.get_program())
+            .args(command.get_args())
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_restored(&h2);
+    }
+
+    #[test]
+    fn an_unlocked_vault_needs_its_current_master_password_when_its_file_is_not_a_vault() {
+        let (h, backup) = setup();
+        unlock(&h);
+        std::fs::write(h.vault_path(), "not a vault").expect("write");
+        let before = everything(&h);
+        h.ui.passwords.lock().unwrap().push_back(None);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(4), "{said}");
+        *h.ui.password_timeouts.lock().unwrap() = vec![0];
+        assert_eq!(restore(&h, &backup).0, Some(4));
+        h.ui.password_timeouts.lock().unwrap().clear();
+        assert_eq!(asked(&h), [CURRENT_PROMPT]);
+        let warned = warnings(&h);
+        assert!(warned.contains(UNLOCKED_WARNING), "{warned}");
+        assert!(
+            warned.contains("it is not a KeePass (KDBX) file"),
+            "{warned}"
+        );
+        assert!(!warned.contains(UNREAD_WARNING), "{warned}");
+        assert_eq!(everything(&h), before);
+        assert!(!status(&h).locked);
+
+        types(&h, &[PASSWORD, OLD_PASSWORD]);
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(asked(&h), [CURRENT_PROMPT, BACKUP_PROMPT]);
+        assert_eq!(std::fs::read(kept(&h)).expect("kept"), b"not a vault");
+        assert_restored(&h);
+    }
+
+    /// Also when it comes during the last dialog and nothing is typed there:
+    /// the restore stops for the lock, not as one that was cancelled.
+    #[test]
+    fn a_lock_during_the_last_empty_answer_stops_the_restore() {
+        let (h, backup) = setup();
+        unlock(&h);
+        types(&h, &["", "", ""]);
+        let socket = h.socket.clone();
+        // After the approval and two passwords.
+        let at = h.ui.dialogs.load(Ordering::SeqCst) + 3;
+        *h.ui.on_dialog.lock().unwrap() = Some((
+            at,
+            Box::new(move || {
+                rusthorse::client::Client::new(socket)
+                    .call(&Request::Lock)
+                    .expect("lock");
+            }),
+        ));
+        let (code, said) = restore(&h, &backup);
+        assert_eq!(asked(&h), [CURRENT_PROMPT; 3]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("the vault was locked before"), "{said}");
+        assert_eq!(audit_outcomes(&h, "restore"), ["allowed_once", "failed"]);
+        assert!(!kept(&h).exists());
+    }
+
+    /// A lock needs no approval, so it must not choose how the current
+    /// password is checked: it stops the restore, whichever dialog is open
+    /// before that check. After it, a lock changes nothing.
+    #[test]
+    fn a_lock_before_the_current_password_is_checked_stops_the_restore() {
+        for (dialog, prompts, done, moved) in [
+            (0, 0, false, true),
+            (0, 0, false, false),
+            (1, 1, false, true),
+            (1, 1, false, false),
+            (2, 2, true, true),
+            (2, 2, true, false),
+        ] {
+            let (h, backup) = setup();
+            unlock(&h);
+            // With the file gone, a fall back to it would ask for no password;
+            // with it there, it would accept this one.
+            if moved {
+                std::fs::rename(h.vault_path(), h.dir.path().join("moved")).expect("move");
+            }
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let socket = h.socket.clone();
+            let at = h.ui.dialogs.load(Ordering::SeqCst) + dialog;
+            *h.ui.on_dialog.lock().unwrap() = Some((
+                at,
+                Box::new(move || {
+                    rusthorse::client::Client::new(socket)
+                        .call(&Request::Lock)
+                        .expect("lock");
+                }),
+            ));
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(asked(&h).len(), prompts, "{dialog}");
+            if done {
+                assert_eq!(code, Some(0), "{said}");
+                assert_restored(&h);
+                continue;
+            }
+            assert_eq!(code, Some(1), "{dialog}: {said}");
+            assert!(said.contains("the vault was locked before"), "{said}");
+            assert_eq!(h.vault_path().exists(), !moved, "{dialog}");
+            assert!(!kept(&h).exists());
+            assert!(status(&h).locked);
+            assert_eq!(audit_outcomes(&h, "restore"), ["allowed_once", "failed"]);
+        }
+    }
+
+    /// A requester that leaves while either password is asked for: its
+    /// dialog is taken down, and the backup is not read before the first.
+    #[test]
+    fn a_restore_whose_requester_leaves_at_a_password_changes_nothing() {
+        for (dialog, whose) in [
+            (1, "the current master password"),
+            (2, "the backup's master password"),
+        ] {
+            let (h, backup) = setup();
+            let before = everything(&h);
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            h.decide(&[Decision::AllowOnce]);
+            let stream = std::os::unix::net::UnixStream::connect(&h.socket).expect("connect");
+            leave_at(&h, dialog, &stream, std::net::Shutdown::Both);
+            let request = Request::Restore {
+                path: backup.to_str().expect("utf8").into(),
+            };
+            rusthorse::protocol::send_frame(&stream, &request, &[]).expect("send");
+            let gone = record_of(&h, "restore", "requester_gone");
+            assert_eq!(gone["detail"], whose);
+            let outcomes = audit_outcomes(&h, "restore");
+            assert_eq!(outcomes, ["allowed_once", "requester_gone"]);
+            assert_eq!(asked(&h).len(), dialog);
+            assert_eq!(everything(&h), before);
+        }
+    }
+
+    /// Leaving at the very moment the current password is confirmed: the
+    /// backup (none here, which a record would tell) is not read.
+    #[test]
+    fn a_restore_whose_requester_left_with_the_current_password_reads_no_backup() {
+        let (h, _) = setup();
+        types(&h, &[PASSWORD]);
+        h.decide(&[Decision::AllowOnce]);
+        h.ui.answers_late.store(true, Ordering::SeqCst);
+        let stream = std::os::unix::net::UnixStream::connect(&h.socket).expect("connect");
+        leave_at(&h, 1, &stream, std::net::Shutdown::Both);
+        let request = Request::Restore {
+            path: "/nonexistent/backup.kdbx".into(),
+        };
+        rusthorse::protocol::send_frame(&stream, &request, &[]).expect("send");
+        let aborted = record_of(&h, "restore", "aborted");
+        assert!(
+            aborted["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("before the backup was read")),
+            "{aborted}"
+        );
+        assert_eq!(audit_outcomes(&h, "restore"), ["allowed_once", "aborted"]);
+    }
+
+    /// Every record comes before what it records: with a log that cannot be
+    /// written, from the start or from the last dialog on, nothing changes.
+    #[test]
+    fn an_unwritable_audit_log_restores_nothing() {
+        for dialog in [0, 2] {
+            let (h, backup) = setup();
+            types(&h, &[PASSWORD, OLD_PASSWORD]);
+            let before = std::fs::read(h.vault_path()).expect("vault");
+            let audit = h.audit.clone();
+            *h.ui.on_dialog.lock().unwrap() = Some((
+                dialog,
+                Box::new(move || {
+                    let _ = std::fs::remove_file(&audit);
+                    std::fs::create_dir_all(&audit).expect("a directory in its place");
+                }),
+            ));
+            let (code, said) = restore(&h, &backup);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("cannot write the audit log"), "{said}");
+            assert_eq!(asked(&h).len(), dialog);
+            assert_eq!(std::fs::read(h.vault_path()).expect("vault"), before);
+            let left: Vec<String> = everything(&h).into_keys().collect();
+            assert_eq!(left, ["backup.kdbx", "vault.kdbx"]);
+        }
+    }
+
+    /// With zenity, whose dialogs cannot scroll, each dialog as these tests
+    /// make it fits the screen by the agent's estimate.
+    #[test]
+    fn the_dialogs_of_a_restore_fit_the_screen() {
+        use rusthorse::ui::{approval_too_tall, metrics, prompt_height};
+        for start_unlocked in [false, true] {
+            let (h, backup) = setup();
+            if start_unlocked {
+                unlock(&h);
+            }
+            std::fs::write(h.vault_path(), "not a vault").expect("write");
+            types(&h, &["", "wrong", "wrong"]);
+            restore(&h, &backup);
+            let request = h.ui.last_approval.lock().unwrap().clone().expect("asked");
+            assert_eq!(approval_too_tall(&request), None);
+            for prompt in h.ui.password_prompts.lock().unwrap().iter() {
+                assert!(prompt_height(prompt) <= metrics::MAX_HEIGHT / 2, "{prompt}");
+            }
+        }
     }
 }

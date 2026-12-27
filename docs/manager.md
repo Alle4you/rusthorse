@@ -9,14 +9,13 @@ approval dialog.
 
 The manager is designed in [ADR 0007](adr/0007-visual-manager.md), in three
 milestones. The first is done and reviewed, and so are the Settings and
-History pages of the second and the import windows of the third. The rest
+History pages of the second and the import windows of the third;
+[restoring a backup](#restore-a-backup) was added on 2026-12-26. The rest
 of that design will not be built: a page of remembered approvals (approvals
 are no longer remembered,
 [ADR 0014](adr/0014-no-remembered-approvals.md)), a hand-off to KeePassXC, and editing notes, which the Edit form
 announced (ADR 0007, amended 2026-11-19). The table below says what serves
-instead. Restoring a backup is not planned in the manager or
-in the agent: it is done by hand, by putting the backup file in the vault's
-place ([installation](installation.md#backups-and-restore)). No version of
+instead. No version of
 Rusthorse has been released: try the manager with fake entries first.
 
 ## What it does today
@@ -29,9 +28,9 @@ Rusthorse has been released: try the manager with fake entries first.
 | Create, edit, rename, move and delete entries; generate a random value | |
 | Show a value or notes, after approval | |
 | Copy a value to the clipboard, after approval | |
-| Two commands to copy for an entry: one that gives its value to a program (`rusthorse run`), and a template that gives the program a temporary token through the credential broker instead (`rusthorse run --broker`) | A hand-off to KeePassXC: the vault is [edited there by hand](installation.md#editing-the-vault-in-keepassxc). Restoring a backup is not planned in the manager: it is done by hand ([installation](installation.md#backups-and-restore)) |
+| Two commands to copy for an entry: one that gives its value to a program (`rusthorse run`), and a template that gives the program a temporary token through the credential broker instead (`rusthorse run --broker`) | A hand-off to KeePassXC: the vault is [edited there by hand](installation.md#editing-the-vault-in-keepassxc). |
 | Import from GNOME Keyring or a `.env` file; the agent reads the values | |
-| Verified backup of the vault; change of the master password | |
+| Verified backup of the vault, and restoring one; change of the master password | |
 | The grants of the credential broker: list them, revoke one or all, also while the vault is locked | |
 | The history: what the agent recorded in its audit log, newest first, while the vault is unlocked | |
 | The agent's settings — auto-lock, the dialog timeout, locking on suspend and on screen lock — changed with the agent's approval while the vault is unlocked | |
@@ -97,7 +96,7 @@ The pages, in the sidebar's order:
 | **Entries** | The list and the details, above. |
 | **Grants** | The credential broker's grants: [list and revoke](#grants-of-the-credential-broker). |
 | **History** | The agent's [audit log](#history). |
-| **Import & backup** | [Import](#import-from-gnome-keyring-or-a-env-file) and [back up](#back-up-the-vault). |
+| **Import & backup** | [Import](#import-from-gnome-keyring-or-a-env-file), [back up](#back-up-the-vault) and [restore](#restore-a-backup). |
 | **Settings** | The [agent's settings](#agent-settings) and the [master password](#change-the-master-password). |
 | **Status** | What the agent reports, read every five seconds: its state, version and protocol, the vault file, the program that shows its dialogs, the credential broker and its active grants, the agent's program, what else locks the vault ("Also locks on"), and "Restart needed" after an upgrade. It is not `rusthorse doctor`: file permissions, the service and desktop isolation are not checked there. |
 | **Help** | A short version of this guide. |
@@ -542,13 +541,27 @@ encrypted vault and checks that the copy opens with the current master
 password. A copy whose check fails is left in place, and the message names
 it. Keep backups somewhere else as well.
 
-The manager does not restore a backup, and neither does the agent: you put
-the file in the vault's place yourself, as the page's **Restore** note says
-([the steps](installation.md#backups-and-restore)).
-
 To look at the vault in KeePassXC, open a **backup copy**: locking is not
 exclusive — another program can ask the agent to unlock the live vault while
 KeePassXC writes it ([threat model L15](threat-model.md)).
+
+### Restore a backup
+
+**Import & backup → Restore a backup…** asks for the backup's absolute path
+(**Choose…** opens a file dialog) and sends it to the agent, which does the
+rest in its own dialogs: your approval, the vault's **current** master
+password, then the one the backup was made with. The window sees neither
+password and never opens the file. It works with the vault locked or
+unlocked, and without a vault: then, as after moving the vault's file away
+with the vault locked, only the backup's password is asked for.
+
+The backup becomes the vault, as it was when it was made: what you added or
+changed since is not in it. The vault is locked, the credential broker's
+grants end, and the file that was the vault is kept next to it, under the
+name the last line shows (`vault.kdbx.before-restore`, or with a number).
+If you deny, cancel or do not know the current password, nothing changes.
+For a forgotten master password, and for one entry only, see
+[the installation guide](installation.md#backups-and-restore).
 
 ### Agent settings
 

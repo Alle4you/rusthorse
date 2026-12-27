@@ -129,6 +129,18 @@ fn chooser_offers(chooser: &gtk::FileChooserDialog) -> (Option<PathBuf>, Option<
     )
 }
 
+/// The file chosen in the file dialog.
+#[allow(deprecated)]
+fn chooser_picks(chooser: &gtk::FileChooserDialog) -> Option<PathBuf> {
+    chooser.file().and_then(|f| f.path())
+}
+
+/// Mark `file` in the file dialog.
+#[allow(deprecated)]
+fn mark_file(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
+    chooser.set_file(&gio::File::for_path(file)).unwrap();
+}
+
 /// Wait until the file dialog has loaded its first folder, which it does in
 /// the background (it shows a busy cursor meanwhile): with GTK 4.22, another
 /// folder set before that makes it show an error, and Save does nothing.
@@ -1033,6 +1045,93 @@ fn desktop_flow() {
     button(&editor, "Back up").emit_clicked();
     settle(&s);
     assert!(backup.is_file());
+
+    // Restore: the button is on the page, and opens a form that sends the
+    // agent the path alone; a relative one is refused in the form.
+    button(&s.window, "Restore a backup…").emit_clicked();
+    let editor = s.editor.borrow().as_ref().unwrap().clone();
+    assert_eq!(editor.title().as_deref(), Some("Restore a backup"));
+    let path = entry_rows(&editor).remove(0);
+    path.set_text("backup.kdbx");
+    button(&editor, "Restore…").emit_clicked();
+    assert!(s.job.borrow().is_none());
+    assert!(
+        descendants(&editor)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .any(|l| l.text().starts_with("Use an absolute path"))
+    );
+    // Choose… starts in the folder of the path typed, and opens a file.
+    // (GTK 4.22 may mark the folder's first item instead of that file, so
+    // the test chooses it.)
+    path.set_text(backup.to_str().unwrap());
+    let chooser = file_chooser(&editor);
+    settled(&chooser);
+    assert_eq!(chooser_offers(&chooser).0.as_deref(), Some(dir.path()));
+    mark_file(&chooser, &backup);
+    spin_until(|| chooser_picks(&chooser).as_deref() == Some(backup.as_path()));
+    path.set_text("");
+    button(&chooser, "_Open").emit_clicked();
+    spin_until(|| path.text() == backup.to_str().unwrap());
+    spin_until(|| open_file_chooser().is_none());
+    snapshot_window(&editor, "restore.png");
+    let vault = dir.path().join("fake.kdbx");
+    let kept = dir.path().join("fake.kdbx.before-restore");
+    // Denied: nothing changes, and the vault stays unlocked.
+    let was = std::fs::read(&vault).unwrap();
+    allowed.store(false, Ordering::SeqCst);
+    button(&editor, "Restore…").emit_clicked();
+    settle(&s);
+    assert!(s.message.text().contains("denied"), "{}", s.message.text());
+    assert_eq!(s.pill.text(), "Unlocked");
+    assert_eq!(std::fs::read(&vault).unwrap(), was);
+    assert!(!kept.exists());
+    allowed.store(true, Ordering::SeqCst);
+    // What changes after the backup is gone from the vault with it.
+    let client = rusthorse::client::Client::new(s.socket.clone());
+    let list = || match client.call(&Request::List).unwrap() {
+        Response::Entries { entries } => entries,
+        other => panic!("{}", other.kind()),
+    };
+    let entry = list().remove(0);
+    let edited = client
+        .call(&Request::Edit {
+            name: entry.id.clone(),
+            changes: rusthorse::protocol::EntryChanges {
+                username: Some("after-the-backup".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(matches!(edited, Response::Ok { .. }));
+    let was = std::fs::read(&vault).unwrap();
+    assert_ne!(was, std::fs::read(&backup).unwrap());
+    // Allowed: the backup is the vault, locked; the list is forgotten and
+    // the answer, with the name of the file kept, stays readable.
+    s.restore();
+    let editor = s.editor.borrow().as_ref().unwrap().clone();
+    entry_rows(&editor)[0].set_text(backup.to_str().unwrap());
+    button(&editor, "Restore…").emit_clicked();
+    settle(&s);
+    spin_until(|| s.job.borrow().is_none() && s.pill.text() == "Locked");
+    assert!(s.entries.borrow().is_empty());
+    assert!(s.group_names.borrow().is_empty());
+    assert_eq!(s.groups.model().unwrap().n_items(), 1, "groups still named");
+    assert!(
+        s.message.text().contains(kept.to_str().unwrap()),
+        "{}",
+        s.message.text()
+    );
+    assert_eq!(
+        std::fs::read(&vault).unwrap(),
+        std::fs::read(&backup).unwrap()
+    );
+    assert_eq!(std::fs::read(&kept).unwrap(), was);
+    button(&s.window, "Unlock").emit_clicked();
+    settle(&s);
+    spin_until(|| s.job.borrow().is_none() && !s.entries.borrow().is_empty());
+    assert_eq!(list().remove(0).fields.username, entry.fields.username);
+    s.rows.select_row(s.rows.row_at_index(0).as_ref());
 
     // Metadata edit uses UUID, keeps the password, and refreshes the list.
     s.edit(s.current());
