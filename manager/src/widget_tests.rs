@@ -129,12 +129,35 @@ fn chooser_offers(chooser: &gtk::FileChooserDialog) -> (Option<PathBuf>, Option<
     )
 }
 
+/// Wait until the file dialog has loaded its first folder, which it does in
+/// the background (it shows a busy cursor meanwhile): with GTK 4.22, another
+/// folder set before that makes it show an error, and Save does nothing.
+#[allow(deprecated)]
+#[track_caller]
+fn settled(chooser: &gtk::FileChooserDialog) {
+    let busy = |w: &gtk::Widget| {
+        w.cursor()
+            .and_then(|c| c.name())
+            .is_some_and(|name| name == "progress" || name == "wait")
+    };
+    spin_until(|| {
+        chooser.current_folder().is_some()
+            && !busy(chooser.upcast_ref())
+            && !descendants(chooser).iter().any(busy)
+    });
+    drain();
+}
+
 /// In the file dialog, go to `file`'s folder, type its name and click Save.
 #[allow(deprecated)]
 fn save_as(chooser: &gtk::FileChooserDialog, file: &std::path::Path) {
+    settled(chooser);
     chooser
         .set_current_folder(Some(&gio::File::for_path(file.parent().unwrap())))
         .unwrap();
+    let folder = file.parent().map(PathBuf::from);
+    spin_until(|| chooser.current_folder().and_then(|f| f.path()) == folder);
+    settled(chooser);
     chooser.set_current_name(file.file_name().unwrap().to_str().unwrap());
     button(chooser, "_Save").emit_clicked();
 }
@@ -993,6 +1016,7 @@ fn desktop_flow() {
     spin_until(|| path.text() == backup.to_str().unwrap());
     // Again, it starts at that path; cancelled, it leaves the path as it was.
     let chooser = file_chooser(&editor);
+    settled(&chooser);
     assert_eq!(
         chooser_offers(&chooser),
         (Some(dir.path().to_path_buf()), Some("backup.kdbx".into()))
