@@ -2337,6 +2337,11 @@ impl Manager {
         while let Some(row) = self.rows.first_child() {
             self.rows.remove(&row);
         }
+        // The filter names the groups.
+        self.group_names.borrow_mut().clear();
+        self.groups
+            .set_model(Some(&gtk::StringList::new(&["All groups"])));
+        self.groups.set_selected(0);
         self.filling.set(false);
         self.paint_empty("Unlock to see your entries.");
     }

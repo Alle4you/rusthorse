@@ -392,6 +392,8 @@ under **Changed** and protocol changes always bump `PROTOCOL_VERSION`.
 
 ### Fixed
 
+- **The manager forgets the names of the groups when the vault locks**: the
+  group filter kept them until the next unlock.
 - The audit log's name is synced, not only its data: before each record,
   and so before its action goes ahead, the agent checks that the directory
   that holds the log holds the file the record goes into, then syncs it, and

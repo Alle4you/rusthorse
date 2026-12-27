@@ -909,6 +909,9 @@ fn desktop_flow() {
     spin_until(|| s.pill.text() == "Locked" || Instant::now() >= seen);
     assert_eq!(s.pill.text(), "Locked", "lock not seen during the request");
     assert!(s.entries.borrow().is_empty());
+    // The group filter names what the vault holds too.
+    assert!(s.group_names.borrow().is_empty());
+    assert_eq!(s.groups.model().unwrap().n_items(), 1, "groups still named");
     assert!(s.job.borrow().is_some(), "the request is still waiting");
     hold.store(false, Ordering::SeqCst);
     settle(&s);
